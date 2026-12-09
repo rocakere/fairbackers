@@ -8,8 +8,10 @@
 | 网络 | devnet（主网上线后同一份源码、同一套构建命令） |
 | Upgrade authority | `JAw2puwRMQ3z29sv7LnHn5x12SprJfVhCg6qQUeq4DHk`（未弃权） |
 | 指令数 | 25 |
-| 构建产物 | `fair_core.so`，688,720 B |
-| 产物 sha256 | `a2d25cb06369dc97636fc7935ba436503fc31a8fffc095c9913b3c9b74fec0f1` |
+| 构建产物 | `fair_core.so`，685,136 B |
+| 产物 sha256 | `6ae81dff55aa8e0b72beca30c737f6d3abc21d085065132892b90bccb9a4280b` |
+| 可验证哈希 | `7fcd7af2a8b7c51789e5d90920698ea1492f01839593d09ca8ba7448b8906417`（链上 = 重建） |
+| verify 记录 | commit `cf22e58` · tx `242hJBUMMTPMJsRkQrhwSTSV8ie7v7r9J8JtKdSgnRUpYvv9zBjS9hfAPEUJAfh9WqknVfJjFGC9yWEdnXR6gESY` |
 | 工具链 | Solana/Agave **v4.2.0**（SBPF v3）+ Anchor **0.31.0** |
 | 构建命令 | `solana-verify build --library-name fair_core --arch v3` |
 
