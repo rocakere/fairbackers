@@ -199,6 +199,58 @@ pub fn split_bps(total: u64, parts: &[u16]) -> [u64; 4] {
     out
 }
 
+/// DAMM 池必须正好是「这条白名单记录的 `migration_config` 派生出来的那一个」。
+///
+/// 只校验 `active` + `program` 是不够的：改成「一个 program 下多条 config 记录」之后，
+/// 随便传一条已登记记录都能通过，等于把校验退化成「本程序登记过某个 config」。
+/// 这里用传入记录自己的 config 现场派生，位数不够就报错，与 `bind_pool` 同一套规则。
+pub fn verify_damm_pool(
+    allowed: &crate::state::AllowedDamm,
+    mint: &Pubkey,
+    pool: &Pubkey,
+    pool_data: &[u8],
+) -> Result<()> {
+    // 两个 mint 的先后不在本程序里假设：链上池可能是 (本币, WSOL)，也可能反过来。
+    // 地址由 (config, 本币, WSOL) 唯一确定，顺序不给出任何可乘之机。
+    let derive = |first: &Pubkey, second: &Pubkey| {
+        Pubkey::find_program_address(
+            &[
+                crate::constants::DAMM_POOL_SEED,
+                allowed.migration_config.as_ref(),
+                first.as_ref(),
+                second.as_ref(),
+            ],
+            &allowed.program,
+        )
+        .0
+    };
+    require!(
+        derive(mint, &crate::constants::WSOL_MINT) == *pool
+            || derive(&crate::constants::WSOL_MINT, mint) == *pool,
+        crate::errors::FairError::CurveShapeMismatch
+    );
+
+    // 迁移后 0.5% 的费率写在「池」上（不是 cp-amm 的 config）。
+    // 偏移与真值都来自这张白名单记录：外部程序一旦换布局，新增一条记录即可适配，
+    // 不需要改字节码（版本0 就是写死在这里，弃权后外部一变就停摆）。
+    // 读的是池上的真值而不是 config：外部程序里确实有一条 `update_pool_fees` 能直接改池，
+    // 我们没有它的 operator 权、也拦不住别人改，能做的最强保护是「一旦变了就拒绝继续分账」。
+    let fee_off = allowed.pool_cliff_fee_off as usize;
+    require!(
+        pool_data.len() >= fee_off + 8,
+        crate::errors::FairError::CurveShapeMismatch
+    );
+    let mut fee_buf = [0u8; 8];
+    fee_buf.copy_from_slice(&pool_data[fee_off..fee_off + 8]);
+    require_eq!(
+        u64::from_le_bytes(fee_buf),
+        allowed.expected_pool_fee,
+        crate::errors::FairError::DammFeeMismatch
+    );
+
+    Ok(())
+}
+
 /// 程序自有账户之间的 lamport 划转。不能走 system_program::transfer（那是系统账户专用）。
 pub fn move_lamports<'info>(
     from: &AccountInfo<'info>,

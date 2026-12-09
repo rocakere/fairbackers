@@ -56,6 +56,12 @@ pub const DBC_FEE_DENOMINATOR: u64 = 1_000_000_000;
 // ---------- 分账比例（写死，无 setter） ----------
 pub const BPS_DENOM: u64 = 10_000;
 
+/// 发币固定手续费：0.01 SOL，从发币人（payer）直接转进运营金库 `config.ops_vault`。
+/// 写死成常量、不给 setter —— 一旦对外开放可变费率，冻结就没有意义。
+/// 注意：只有走本程序 `create_child_token` 登记的发币才收得到；
+/// 绕过平台直接去曲线程序建池的人本来就拿不到曲线费分成与迁移绑定，这是「平台费」的天然边界。
+pub const CREATE_FEE_LAMPORTS: u64 = 10_000_000;
+
 /// 母币 4/3/2/1：销毁 / 分红 / 加池 / 运营
 pub const MOTHER_BURN_BPS: u16 = 4_000;
 pub const MOTHER_DIVIDEND_BPS: u16 = 3_000;
@@ -79,10 +85,14 @@ pub const DIVIDEND_MIN_LAMPORTS: u64 = 20 * 1_000_000_000;
 pub const DIVIDEND_MAX_LAMPORTS: u64 = 200 * 1_000_000_000;
 
 // ---------- 金库出钱的护栏 ----------
-/// 回购/加池的滑点余量：链上按池子实时储备自算理论输出，再打这个折扣当地板，
+/// 加池「买一半」的滑点余量：链上按池子实时储备自算理论输出，再打这个折扣当地板，
 /// 调用方传的 min_* 只能在这个地板之上加严，不能放宽。3% 覆盖池费与取整。
+/// 回购不再使用这条地板（见 `BUYBACK_MAX_LAMPORTS` 的说明）。
 pub const MAX_SLIPPAGE_BPS: u64 = 300;
-// 加池没有额外的单次上限常量：档位就是 AUTO_EXEC_MIN_LAMPORTS（5 SOL，2.5 买 FAIR + 2.5 配对）。
+
+/// 回购单笔上限：一次最多从销毁金库拿 5 SOL 出去买母币销毁，够一轮就停。
+/// 分批发的好处是即使池子深度一时变薄，也只会有一小笔买在高位，且不会把金库一次清空。
+pub const BUYBACK_MAX_LAMPORTS: u64 = 5 * 1_000_000_000;
 
 // ---------- 曲线账户形状的默认偏移 ----------
 // 仅作为 `allow_curve` 落库时的缺省值：运行期一律读 AllowedCurve，这里改了也不影响已建的表。
@@ -136,24 +146,14 @@ pub const DAMM_POSITION_SEED: &[u8] = b"position";
 /// token_a / token_b 按字节序排（与 DBC 同构）。2026-12-08 在本地链上按真实池反推验证过。
 pub const DAMM_POOL_SEED: &[u8] = b"pool";
 
-// ---------- DAMM 池账户布局（cp-amm v2，2026-12-08 本地链逐字节实测） ----------
-pub const DAMM_POOL_TOKEN_A_MINT_OFF: usize = 168;
-pub const DAMM_POOL_TOKEN_B_MINT_OFF: usize = 200;
-/// 池里登记的两个金库地址。`bind_pool` 拿传入的金库与它们逐一比对，
-/// 防止有人拿同一池子的其它代币账户（比如自己造的同 mint 假账户）顶替。
-pub const DAMM_POOL_TOKEN_A_VAULT_OFF: usize = 232;
-pub const DAMM_POOL_TOKEN_B_VAULT_OFF: usize = 264;
-/// 收费模式：1 = OnlyB（只收 WSOL 侧），迁移池恒为该值。
-pub const DAMM_POOL_COLLECT_FEE_MODE_OFF: usize = 484;
-pub const DAMM_POOL_CREATOR_OFF: usize = 648;
-/// `collect_fee_mode` 的取值：OnlyB。
-pub const DAMM_COLLECT_FEE_MODE_ONLY_B: u8 = 1;
-/// position 账户里 `pool` 字段的偏移（判别子 8 字节之后第一个字段）。
-pub const DAMM_POSITION_POOL_OFF: usize = 8;
-/// position 账户里 `permanent_locked_liquidity`（u128）的偏移。
-/// 迁移后由 DBC/DAMM 锁定的那部分必须真的大于 0，才叫「永久锁」——否则绑上去的
-/// 只是个空仓，加池的 SOL 立刻能被 creator 提走。
-pub const DAMM_POSITION_LOCKED_LIQ_OFF: usize = 184;
+// ---------- DAMM 池账户布局 ----------
+// 这些偏移**不再写在代码里**：cp-amm 每一次布局变更，靠新增一条 `allowed_damm` 记录即可适配，
+// 合约字节码不动、升级权可永久放弃。当前这一代（cp-amm v2，2026-12-08 本地链逐字节实测）的取值：
+//   token_a_mint@168  token_b_mint@200  token_a_vault@232  token_b_vault@264
+//   collect_fee_mode@484(1=OnlyB)  creator@648  cliff_fee@8(0.5% = 5_000_000 / 1e9)
+//   position: pool@8  permanent_locked_liquidity@184
+// 它们现在只出现在 `scripts/bootstrap-mother.mjs` 的登记参数里，链上以记录为准。
+
 pub const DBC_EVENT_AUTHORITY_SEED: &[u8] = b"__event_authority";
 pub const DBC_TOKEN_VAULT_SEED: &[u8] = b"token_vault";
 /// `claim_creator_trading_fee(max_amount_a: u64, max_amount_b: u64)`

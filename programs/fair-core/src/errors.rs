@@ -98,4 +98,6 @@ pub enum FairError {
     InvalidPosition,
     #[msg("only the original pool creator can register this token")]
     NotPoolCreator,
+    #[msg("damm pool fee does not match the protocol post fee")]
+    DammFeeMismatch,
 }

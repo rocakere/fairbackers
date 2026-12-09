@@ -1,29 +1,54 @@
-# FAIR / FLP v1 — 可验证构建源码镜像
+# FAIR · fair-core v1（第六世界）源码镜像
 
-公平发射协议（FairLaunch Protocol）版本 1 合约的**去密钥源码镜像**，用于 solana-verify 的可复现构建比对。仓库内不含私钥、助记词、`.env` 或任何 RPC 凭据；运行所需密钥与端点一律由使用者自己通过环境变量提供。
-
-## 对象
+本仓库只放**链上跑的那份程序源码**，用于 `solana-verify` 可复现构建与第三方核对。
 
 | 项 | 值 |
-| --- | --- |
-| 程序名 | `fair-core`（Anchor，25 条指令） |
-| Devnet Program ID | `fairMPLfy3SzF2zXoM326YFg4K4dku3b79Nq44JJd7f` |
-| ProgramData | `HJSj1sjnHrHvPTLoEZvDdNeB3p7gsoqusEHS1XS5XbpS` |
-| 升级权（当前未弃权） | `JAw2puwRMQ3z29sv7LnHn5x12SprJfVhCg6qQUeq4DHk` |
-| 部署字节码 | 688,720 B · sha256 `a2d25cb06369dc97636fc7935ba436503fc31a8fffc095c9913b3c9b74fec0f1` |
-| IDL | sha256 `f8651c0eb23ab50307a5b1790070f5cd2514f7caa3b4978f2832348439ea89fe` |
+|---|---|
+| Program ID | `fairMPLfy3SzF2zXoM326YFg4K4dku3b79Nq44JJd7f` |
+| 网络 | devnet（主网上线后同一份源码、同一套构建命令） |
+| Upgrade authority | `JAw2puwRMQ3z29sv7LnHn5x12SprJfVhCg6qQUeq4DHk`（未弃权） |
+| 指令数 | 25 |
+| 构建产物 | `fair_core.so`，688,720 B |
+| 产物 sha256 | `a2d25cb06369dc97636fc7935ba436503fc31a8fffc095c9913b3c9b74fec0f1` |
+| 工具链 | Solana/Agave **v4.2.0**（SBPF v3）+ Anchor **0.31.0** |
+| 构建命令 | `solana-verify build --library-name fair_core --arch v3` |
 
-## 构建
+## 复现
 
 ```bash
-anchor build
-shasum -a 256 target/deploy/fair_core.so
+git clone https://github.com/rocakere/fairbackers
+cd fairbackers
+solana-verify build --library-name fair_core --arch v3 \
+  -b solanafoundation/solana-verifiable-build:4.2.0
+solana-verify get-executable-hash target/deploy/fair_core.so
+
+# 与链上比对
+solana-verify get-program-hash -u https://api.devnet.solana.com \
+  fairMPLfy3SzF2zXoM326YFg4K4dku3b79Nq44JJd7f
 ```
 
-重出的哈希应与上表一致；不一致通常是工具链版本不同，按 `Anchor.toml` / `rust-toolchain.toml` 固定版本后重试。
+必须锁 `--arch v3`：devnet（Agave ≥4.4）已禁止部署 SBPF v0 产物。
 
-## 公开口径
+## 经济口径（写死在代码里的常量）
 
-经济参数（母币 40/30/20/10、子币 85/10/5、母币曲线 65/30/5、子币曲线 70/30/0、1.5% / 0.5% 费率、400 SOL 迁移门、5% 预留 180 天 cliff + 10×30 天、0.01 SOL 发币费、加池恰好 5 SOL、回购 5 SOL 上限、分红 20–200 SOL）全部是编译期常量。
+- 发币费 **0.01 SOL**（`CREATE_FEE_LAMPORTS`），在 `create_child_token` 末尾由发币人转进 `config.ops_vault`；前面任何校验失败整笔原子回滚，不会出现「收了钱没发成币」。
+- 曲线毕业阈值 **恰好 400 SOL / 总量 10 亿**，偏离直接 `CurveShapeMismatch`，不是建议值。
+- 母币 65% 曲线 / 30% 迁移进池永久锁定 / 5% 预留；子币 70% 曲线 / 30% 迁移进池。
+- 回购单笔上限 **5 SOL**（`BUYBACK_MAX_LAMPORTS`），只有 `config.ops`（回购执行人，admin 两步之外可即时轮换的 `set_ops`）能调。
+- 加池档位 **恰好 5 SOL**（`AUTO_EXEC_MIN_LAMPORTS`），金库超档后任何人可调 `add_liquidity_vault`。
 
-链上可变面只有 6 条 admin-only setter（`set_ops_owner` / `set_dividend_authority` / `set_ops` / `set_paused` / `set_curve_active` / `set_damm_active`）与 `propose_admin` + `accept_admin` 两步移交。升级权当前保留在部署钥，主网计划移交 2/3 多签，弃权是之后单独一步。
+## 三个出口
+
+`exit_mode` 在 `create_child_token` 一笔交易里写死（0 = 销毁 / 1 = 分红 / 2 = 外接程序），**没有 setter、没有事后绑定、没有失败回落**。第三出口在指令内做四条件校验（地址非 System、非 executable、owner 非本协议、账户存在）。
+
+## 还能改什么
+
+只有三处，且全部要 admin 签名：三个收款地址（`set_dividend_authority` / `set_ops_owner` / `set_ops`）、白名单登记与启停（`allow_curve` / `set_curve_active` / `allow_damm` / `set_damm_active`）、`set_paused`。admin 移交是两步的（`propose_admin` → `accept_admin`）。
+
+不存在 `set_params`、`close`、`migrate`、`set_upgrade_authority`；经济常量（费率、阈值、锁仓比例、5% 预留、`dev_beneficiary`）没有 setter。
+
+**唯一没有放弃的是升级权**：主网前不烧，用来兜底；这也是当前最大的单点信任，已写在官网 audit 页的已知限制里。
+
+## 版本0 的死因（为什么这一版参数化）
+
+v0 把外部协议地址与账户布局写死在字节码里，弃权后外部一变就整体停摆。v1 把曲线表与 DAMM 池的偏移、预期费率、CPI 判别子全部放进白名单记录（`AllowedCurve` / `AllowedDamm`，一条记录 = 一代布局 + 一张迁移配置），换外部协议的动作变成「建新 config → 新增一条记录 → 新币走新记录」，老记录照旧跑老币，字节码不动。

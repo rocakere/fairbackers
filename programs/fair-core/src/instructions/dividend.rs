@@ -142,8 +142,14 @@ pub struct ClaimDividend<'info> {
     )]
     pub round: Account<'info, DividendRound>,
 
+    /// 领取记录。
+    ///
+    /// 用 `init_if_needed` 而不是 `init`：`init` 下第二次领取会被 Anchor 以
+    /// 「account already in use」（custom 0）拒掉，负例只能拿这个不相关的错误凑通过，
+    /// 真正的 AlreadyClaimed(6036) 永远不会出现。改成 init_if_needed 后由下面第一行
+    /// 显式判定「已经领过」，错误码才是 6036。
     #[account(
-        init,
+        init_if_needed,
         payer = claimant,
         space = 8 + DividendClaim::INIT_SPACE,
         seeds = [DIVIDEND_CLAIM_SEED, &round_id.to_le_bytes(), claimant.key().as_ref()],
@@ -166,6 +172,9 @@ pub fn claim_dividend(
 ) -> Result<()> {
     let round = &ctx.accounts.round;
     require!(!ctx.accounts.config.paused, FairError::Paused);
+    // 领取记录 amount > 0 就是「这一轮已经领过」：init_if_needed 新建的记录是零值。
+    // 放在 proof 校验之前，重复领取的失败原因稳定是 AlreadyClaimed。
+    require!(ctx.accounts.claim_record.amount == 0, FairError::AlreadyClaimed);
     require!(amount > 0, FairError::InvalidParameter);
     require!(
         round.claimed_lamports.saturating_add(amount) <= round.total_lamports,
@@ -212,9 +221,13 @@ pub fn claim_dividend(
 
     let round = &mut ctx.accounts.round;
     round.claimed_lamports = round.claimed_lamports.saturating_add(amount);
-    // 这一笔从「已承诺」挪到「已兑现」。
-    ctx.accounts.config.dividend_outstanding =
-        ctx.accounts.config.dividend_outstanding.saturating_sub(amount);
+    // 这一笔从「已承诺」挪到「已兑现」。checked 同上：扣穿了就是账本坏了，不能静默夹 0。
+    ctx.accounts.config.dividend_outstanding = ctx
+        .accounts
+        .config
+        .dividend_outstanding
+        .checked_sub(amount)
+        .ok_or(FairError::MathOverflow)?;
 
     emit!(DividendClaimed {
         round_id,
@@ -278,8 +291,16 @@ pub fn close_round(ctx: Context<CloseRound>, _round_id: u64) -> Result<()> {
     // 没被领走的那部分从「已承诺」里撤出，金库里的钱重新变回可用余额。
     // 注意这不是「退款」：钱从没离开金库，只是这条承诺作废。事件里两者分开记，
     // 否则审计对账时会把 `refunded` 当成真的搬过钱。
-    ctx.accounts.config.dividend_outstanding =
-        ctx.accounts.config.dividend_outstanding.saturating_sub(unclaimed);
+    //
+    // 扣减用 checked 而不是 saturating：本账本上的每一分都是「开轮时加、领取时减、
+    // 封轮时退」，任何一次减到负数都说明前两步的对账逻辑坏了 —— 静默夹成 0 会把
+    // 多扣一次、重复扣一次的 bug 一起吞掉，事后只能靠余额反推。
+    ctx.accounts.config.dividend_outstanding = ctx
+        .accounts
+        .config
+        .dividend_outstanding
+        .checked_sub(unclaimed)
+        .ok_or(FairError::MathOverflow)?;
     emit!(RoundClosed {
         round_id: ctx.accounts.round.id,
         refunded: refund,

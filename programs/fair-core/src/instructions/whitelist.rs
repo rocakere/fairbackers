@@ -154,6 +154,29 @@ pub fn set_curve_active(ctx: Context<ToggleCurve>, active: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct AllowDammArgs {
+    /// 池账户偏移（全部强制非零，0 等于「这一项不校验」）
+    pub pool_cliff_fee_off: u16,
+    pub pool_token_a_mint_off: u16,
+    pub pool_token_b_mint_off: u16,
+    pub pool_token_a_vault_off: u16,
+    pub pool_token_b_vault_off: u16,
+    pub pool_collect_fee_mode_off: u16,
+    pub pool_creator_off: u16,
+    /// position 账户偏移
+    pub position_pool_off: u16,
+    pub position_locked_liq_off: u16,
+    /// 这一代池子应有的费率分子（1e9 = 100%）与 collect_fee_mode 取值
+    pub expected_pool_fee: u64,
+    pub collect_fee_mode_only_b: u8,
+    /// 四条 CPI 的判别子，全部强制非零
+    pub disc_swap: [u8; 8],
+    pub disc_add_liquidity: [u8; 8],
+    pub disc_permanent_lock: [u8; 8],
+    pub disc_claim_fee: [u8; 8],
+}
+
 #[derive(Accounts)]
 pub struct AllowDamm<'info> {
     #[account(mut)]
@@ -172,7 +195,9 @@ pub struct AllowDamm<'info> {
         init,
         payer = admin,
         space = 8 + AllowedDamm::INIT_SPACE,
-        seeds = [ALLOWED_DAMM_SEED, damm_program.key().as_ref()],
+        // 一个 program 下可以登记多张迁移配置：seed 里带上 config，
+        // 于是「哪条记录」和「哪张 config」在地址层面就绑死，字段被改也解不出同一个地址。
+        seeds = [ALLOWED_DAMM_SEED, damm_program.key().as_ref(), damm_migration_config.key().as_ref()],
         bump
     )]
     pub allowed_damm: Account<'info, AllowedDamm>,
@@ -180,7 +205,7 @@ pub struct AllowDamm<'info> {
     pub system_program: Program<'info, System>,
 }
 
-pub fn allow_damm(ctx: Context<AllowDamm>) -> Result<()> {
+pub fn allow_damm(ctx: Context<AllowDamm>, args: AllowDammArgs) -> Result<()> {
     require!(ctx.accounts.damm_program.executable, FairError::InvalidParameter);
     // 迁移配置必须属于这个 DAMM 程序：否则拿它派生出来的池地址毫无意义，
     // 而 `bind_pool` 后面正是用它锚定「只能绑 DBC 迁移出来的那一个池」。
@@ -188,9 +213,52 @@ pub fn allow_damm(ctx: Context<AllowDamm>) -> Result<()> {
         *ctx.accounts.damm_migration_config.owner == ctx.accounts.damm_program.key(),
         FairError::InvalidParameter
     );
+    // 偏移必填：留 0 就等于「这一项不校验」。与 `allow_curve` 同一口径 ——
+    // 一旦允许留空，所谓严格验证就退化成管理员的填写习惯。
+    require!(
+        args.pool_cliff_fee_off > 0
+            && args.pool_token_a_mint_off > 0
+            && args.pool_token_b_mint_off > 0
+            && args.pool_token_a_vault_off > 0
+            && args.pool_token_b_vault_off > 0
+            && args.pool_collect_fee_mode_off > 0
+            && args.pool_creator_off > 0
+            && args.position_pool_off > 0
+            && args.position_locked_liq_off > 0,
+        FairError::InvalidParameter
+    );
+    // 费率与判别子同样不允许「留空即跳过」：
+    // 判别子留零，CPI 必然打空；费率留零，就等于对「池费被改成 0」也放行。
+    require!(
+        args.expected_pool_fee > 0 && args.expected_pool_fee < DBC_FEE_DENOMINATOR,
+        FairError::InvalidParameter
+    );
+    require!(
+        args.disc_swap != [0u8; 8]
+            && args.disc_add_liquidity != [0u8; 8]
+            && args.disc_permanent_lock != [0u8; 8]
+            && args.disc_claim_fee != [0u8; 8],
+        FairError::InvalidParameter
+    );
+
     let a = &mut ctx.accounts.allowed_damm;
     a.program = ctx.accounts.damm_program.key();
     a.migration_config = ctx.accounts.damm_migration_config.key();
+    a.pool_cliff_fee_off = args.pool_cliff_fee_off;
+    a.pool_token_a_mint_off = args.pool_token_a_mint_off;
+    a.pool_token_b_mint_off = args.pool_token_b_mint_off;
+    a.pool_token_a_vault_off = args.pool_token_a_vault_off;
+    a.pool_token_b_vault_off = args.pool_token_b_vault_off;
+    a.pool_collect_fee_mode_off = args.pool_collect_fee_mode_off;
+    a.pool_creator_off = args.pool_creator_off;
+    a.position_pool_off = args.position_pool_off;
+    a.position_locked_liq_off = args.position_locked_liq_off;
+    a.expected_pool_fee = args.expected_pool_fee;
+    a.collect_fee_mode_only_b = args.collect_fee_mode_only_b;
+    a.disc_swap = args.disc_swap;
+    a.disc_add_liquidity = args.disc_add_liquidity;
+    a.disc_permanent_lock = args.disc_permanent_lock;
+    a.disc_claim_fee = args.disc_claim_fee;
     a.active = true;
     a.bump = ctx.bumps.allowed_damm;
     Ok(())
@@ -205,7 +273,7 @@ pub struct ToggleDamm<'info> {
 
     #[account(
         mut,
-        seeds = [ALLOWED_DAMM_SEED, allowed_damm.program.as_ref()],
+        seeds = [ALLOWED_DAMM_SEED, allowed_damm.program.as_ref(), allowed_damm.migration_config.as_ref()],
         bump = allowed_damm.bump
     )]
     pub allowed_damm: Account<'info, AllowedDamm>,
@@ -215,6 +283,7 @@ pub fn set_damm_active(ctx: Context<ToggleDamm>, active: bool) -> Result<()> {
     ctx.accounts.allowed_damm.active = active;
     emit!(DammToggled {
         program: ctx.accounts.allowed_damm.program,
+        migration_config: ctx.accounts.allowed_damm.migration_config,
         active,
     });
     Ok(())
@@ -236,5 +305,7 @@ pub struct CurveToggled {
 #[event]
 pub struct DammToggled {
     pub program: Pubkey,
+    /// 一个 program 下可以有多条记录，事件里必须带上是哪一张配置，否则链下对不上。
+    pub migration_config: Pubkey,
     pub active: bool,
 }

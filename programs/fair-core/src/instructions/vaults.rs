@@ -1,4 +1,5 @@
 use anchor_lang::prelude::*;
+use anchor_spl::associated_token::AssociatedToken;
 use anchor_spl::token_interface::{Mint, TokenAccount, TokenInterface};
 
 use crate::constants::*;
@@ -32,14 +33,33 @@ pub struct HarvestDevVesting<'info> {
     )]
     pub dev_vault_ata: InterfaceAccount<'info, TokenAccount>,
 
+    /// 受益人本身。`init_if_needed` 建户时要把它当账户用（CPA 需要 authority 的
+    /// AccountInfo），所以单独列出来，地址写死在 config 里 —— 不能拿它给任意地址开户。
+    /// CHECK: 地址由 config.dev_beneficiary 锁定，不读其数据
+    #[account(address = config.dev_beneficiary @ FairError::InvalidParameter)]
+    pub dev_beneficiary: UncheckedAccount<'info>,
+
+    /// 5% 的实际收款 ATA。改 `init_if_needed`：受益人可能从来没持有过母币，
+    /// 之前要求账户已存在，等于把「第一次领取」卡在运维手动建户上。
+    /// 建户的 payer 由调用者出（PDA 垫不了），但 authority 被上面那个账户钉死，
+    /// 所以不可能被用来给任意地址开账户。
     #[account(
-        mut,
-        constraint = beneficiary_ata.mint == mother_mint.key() @ FairError::InvalidParameter,
-        constraint = beneficiary_ata.owner == config.dev_beneficiary @ FairError::InvalidParameter
+        init_if_needed,
+        payer = payer,
+        associated_token::mint = mother_mint,
+        associated_token::authority = dev_beneficiary,
+        associated_token::token_program = token_program
     )]
     pub beneficiary_ata: InterfaceAccount<'info, TokenAccount>,
 
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
     pub token_program: Interface<'info, TokenInterface>,
+
+    pub associated_token_program: Program<'info, AssociatedToken>,
+
+    pub system_program: Program<'info, System>,
 }
 
 pub fn harvest_dev_vesting(ctx: Context<HarvestDevVesting>) -> Result<()> {

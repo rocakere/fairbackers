@@ -286,6 +286,10 @@ pub struct CreateChildToken<'info> {
     )]
     pub launch_receipt: Account<'info, LaunchReceipt>,
 
+    /// CHECK: 运营金库（发币手续费 0.01 SOL 的落点），地址由 config 定死
+    #[account(mut, address = config.ops_vault @ FairError::VaultMismatch)]
+    pub ops_vault: UncheckedAccount<'info>,
+
     pub token_program: Interface<'info, TokenInterface>,
     pub system_program: Program<'info, System>,
 }
@@ -411,6 +415,26 @@ pub fn create_child_token(
 
     let config = &mut ctx.accounts.config;
     config.token_count = config.token_count.saturating_add(1);
+
+    // 发币固定手续费：0.01 SOL，payer → 运营金库。放在最后一步：
+    // 前面任何一条断言打回，整笔交易原子回滚，不会出现「收了钱没发成币」。
+    // 金额是常量、没有 setter；只有走本程序登记的发币才收得到（绕过平台直接建池的人
+    // 本来就拿不到曲线费分成与迁移绑定）。
+    //
+    // 必须走 System 程序的 CPI，不能直接改 lamports：payer 是 System-owned 账户，
+    // 本程序没有它的所有权，直改余额会被运行时判成
+    // 「instruction spent from the balance of an account it does not own」
+    // （2026-12-09 本地回归第一次就是这么失败的）。
+    anchor_lang::system_program::transfer(
+        CpiContext::new(
+            ctx.accounts.system_program.to_account_info(),
+            anchor_lang::system_program::Transfer {
+                from: ctx.accounts.creator.to_account_info(),
+                to: ctx.accounts.ops_vault.to_account_info(),
+            },
+        ),
+        CREATE_FEE_LAMPORTS,
+    )?;
 
     emit!(LaunchRecorded {
         mint: mint_key,

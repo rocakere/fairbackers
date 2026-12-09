@@ -11,15 +11,11 @@ use crate::constants::*;
 use crate::errors::FairError;
 use crate::instructions::fees::ensure_ata;
 use crate::state::{AllowedDamm, Config, TokenConfig};
-use crate::utils::{burn_signed, close_account_signed, move_lamports};
+use crate::utils::{burn_signed, close_account_signed, move_lamports, verify_damm_pool};
 
-// ---------- 外部程序指令判别子（来自其公开发布的客户端） ----------
-pub const SWAP_DISC: [u8; 8] = [248, 198, 158, 145, 225, 117, 135, 200];
-pub const ADD_LIQUIDITY_DISC: [u8; 8] = [181, 157, 89, 67, 143, 182, 52, 72];
-pub const CREATE_POSITION_DISC: [u8; 8] = [48, 215, 197, 153, 96, 203, 180, 133];
-pub const PERMANENT_LOCK_DISC: [u8; 8] = [165, 176, 125, 6, 231, 171, 186, 213];
-pub const CLAIM_POSITION_FEE_DISC: [u8; 8] = [180, 38, 154, 17, 133, 33, 162, 211];
-
+// ---------- 外部程序指令判别子 ----------
+// 不再写死在代码里：四条判别子随白名单记录一起登记（`AllowedDamm::disc_*`），
+// 外部程序换 ABI 时新增一条记录即可，字节码不动。
 const IX_SYNC_NATIVE: u8 = 17;
 
 fn rix(program: Pubkey, data: Vec<u8>, accounts: Vec<AccountMeta>) -> Instruction {
@@ -31,6 +27,7 @@ fn rix(program: Pubkey, data: Vec<u8>, accounts: Vec<AccountMeta>) -> Instructio
 }
 
 fn swap_ix(
+    disc: [u8; 8],
     program: Pubkey,
     pool_authority: Pubkey,
     pool: Pubkey,
@@ -48,7 +45,7 @@ fn swap_ix(
     min_out: u64,
 ) -> Instruction {
     let mut data = Vec::with_capacity(24);
-    data.extend_from_slice(&SWAP_DISC);
+    data.extend_from_slice(&disc);
     data.extend_from_slice(&amount_in.to_le_bytes());
     data.extend_from_slice(&min_out.to_le_bytes());
     rix(
@@ -159,7 +156,10 @@ pub struct BurnBuyback<'info> {
     #[account(mut)]
     pub wsol_ata: UncheckedAccount<'info>,
 
-    #[account(seeds = [ALLOWED_DAMM_SEED, damm_program.key().as_ref()], bump = allowed_damm.bump)]
+    #[account(
+        seeds = [ALLOWED_DAMM_SEED, damm_program.key().as_ref(), allowed_damm.migration_config.as_ref()],
+        bump = allowed_damm.bump
+    )]
     pub allowed_damm: Account<'info, AllowedDamm>,
 
     /// CHECK: 外部 AMM 程序
@@ -191,10 +191,20 @@ pub struct BurnBuyback<'info> {
 
 pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> {
     require!(!ctx.accounts.config.paused, FairError::Paused);
+    // 只有配置里登记的回购执行人（keeper 热钥）能调。
+    // 任何外部人都能调 -> 下一笔回购的时点对外可预测，前面挂卖单就能吃我们的价差。
+    // 改成单签执行后，外部看不到「什么时候买」；而钱本身依旧只能按市价买母币销毁，转不走。
+    require_keys_eq!(
+        ctx.accounts.payer.key(),
+        ctx.accounts.config.ops,
+        FairError::Unauthorized
+    );
     require!(min_fair_out > 0, FairError::InvalidParameter);
 
+    // 老币运营不受白名单开关影响：`active` 只约束「新注册」（见 create / bind），
+    // 停掉一条旧记录不该把已经发出去的币的领费、回购、加池全部冻死。
+    // 全局急停另有 `paused`（admin 多签）。
     let a = &ctx.accounts.allowed_damm;
-    require!(a.active, FairError::DammNotAllowed);
     require_keys_eq!(
         ctx.accounts.damm_program.key(),
         a.program,
@@ -204,6 +214,16 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
         ctx.accounts.pool.key() == ctx.accounts.token_config.pool,
         FairError::PoolNotBound
     );
+    // 传进来的是哪条白名单记录，池就必须由那条记录的 config 派生；顺带对一次 0.5% 费率。
+    {
+        let data = ctx.accounts.pool.try_borrow_data()?;
+        verify_damm_pool(
+            a,
+            &ctx.accounts.token_config.mint,
+            &ctx.accounts.pool.key(),
+            &data,
+        )?;
+    }
 
     // WSOL 解包通道必须是这枚母币自己的 ATA：地址由 (token_config, WSOL) 唯一确定，
     // 任何人塞不进第二个账户。
@@ -234,13 +254,12 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
 
     // 金库不能一次清空：PDA 余额归零会被运行时回收，下一次由 system transfer 补钱进来时
     // 账户会变成 system 名下，本程序就再也签不动它了。留够 0 字节的免租底线。
+    // 另外单笔最多 5 SOL：够一轮就把这一笔做完，剩下的留在金库等下一次。
     let vault = ctx.accounts.burn_vault.to_account_info();
     let rent_min = Rent::get()?.minimum_balance(0);
-    let amount = vault.lamports().saturating_sub(rent_min);
-    require!(
-        amount > AUTO_EXEC_MIN_LAMPORTS,
-        FairError::BelowThreshold
-    );
+    let available = vault.lamports().saturating_sub(rent_min);
+    let amount = available.min(BUYBACK_MAX_LAMPORTS);
+    require!(amount > 0, FairError::BelowThreshold);
 
     // 1. SOL → wSOL
     anchor_lang::system_program::transfer(
@@ -263,15 +282,11 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
         &[],
     )?;
 
-    // 滑点地板：链上按池子实时储备自算，调用方传的值只能加严、不能放宽。
-    let min_out = onchain_min_out(
-        &ctx.accounts.token_a_vault,
-        &ctx.accounts.token_b_vault,
-        amount,
-        MAX_SLIPPAGE_BPS,
-    )?
-    .max(min_fair_out);
-    require!(min_out > 0, FairError::InvalidParameter);
+    // 回购不吃链上滑点地板：地板一旦卡住，池子价格只要偏离 3%，这一笔就永远做不出去，
+    // 等于把销毁整个停掉。现在的约束换成「只有 config.ops 能调 + 单笔 ≤ 5 SOL」：
+    // 时点不可预测、单笔金额硬顶，即使买在短时高位，损失也只是 5 SOL 以内的一部分价差，
+    // 不会出现「要么不做、要么全做」的二元困境。min_fair_out 仍由调用方给，链上照做下限校验。
+    let min_out = min_fair_out;
 
     // 2. wSOL → 母币，直接进 config 的母币 ATA
     //    通道账户归 token_config，DAMM 的 swap 又会把「payer」当成输入账户的 authority，
@@ -282,6 +297,7 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
     let before = ctx.accounts.pair_ata.amount;
     invoke_signed(
         &swap_ix(
+            a.disc_swap,
             ctx.accounts.damm_program.key(),
             ctx.accounts.pool_authority.key(),
             ctx.accounts.pool.key(),
@@ -394,8 +410,9 @@ pub struct AddLiquidityVault<'info> {
     #[account(address = WSOL_MINT)]
     pub wsol_mint: UncheckedAccount<'info>,
 
-    /// CHECK: 母币自己的 WSOL ATA（owner = 母币的 token_config）。理由同 burn_buyback：
-    /// 全平台共用一个 config 名下的 ATA 时，任何别的币领池费都能把这里剩下的配对预算卷走。
+    /// CHECK: WSOL 通道。本指令要求它是 `ATA(config, WSOL)`（见下方 expected_wsol_ata 等值断言）：
+    /// DAMM 的 add_liquidity 只认一个 payer，配对侧 pair_ata 与 position NFT 都归 config，
+    /// 通道只能与 config 同主。跨指令长期存在的通道（领池费、回购）才按各自 token_config 隔离。
     #[account(mut)]
     pub wsol_ata: UncheckedAccount<'info>,
 
@@ -406,7 +423,10 @@ pub struct AddLiquidityVault<'info> {
     )]
     pub pair_ata: InterfaceAccount<'info, TokenAccount>,
 
-    #[account(seeds = [ALLOWED_DAMM_SEED, damm_program.key().as_ref()], bump = allowed_damm.bump)]
+    #[account(
+        seeds = [ALLOWED_DAMM_SEED, damm_program.key().as_ref(), allowed_damm.migration_config.as_ref()],
+        bump = allowed_damm.bump
+    )]
     pub allowed_damm: Account<'info, AllowedDamm>,
 
     /// CHECK: 外部 AMM 程序
@@ -436,9 +456,6 @@ pub struct AddLiquidityVault<'info> {
     pub position_nft_mint: UncheckedAccount<'info>,
     #[account(mut)]
     pub payer: Signer<'info>,
-
-    /// CHECK: NFT 用的代币程序（SPL Token，不是 Token-2022）
-    pub nft_token_program: UncheckedAccount<'info>,
 
     pub token_a_program: Interface<'info, TokenInterface>,
     pub token_b_program: Interface<'info, TokenInterface>,
@@ -474,8 +491,8 @@ pub fn add_liquidity_vault(
         FairError::BelowThreshold
     );
 
+    // 老币运营不受白名单开关影响（`active` 只管新注册，全局急停用 `paused`）。
     let a = &ctx.accounts.allowed_damm;
-    require!(a.active, FairError::DammNotAllowed);
     require_keys_eq!(
         ctx.accounts.damm_program.key(),
         a.program,
@@ -485,6 +502,17 @@ pub fn add_liquidity_vault(
         ctx.accounts.pool.key() == ctx.accounts.token_config.pool,
         FairError::PoolNotBound
     );
+    // 传进来的是哪条白名单记录，池就必须是那条记录的 config 派生出来的 ——
+    // 多记录之后只比 active + program 等于「登记过某个 config 就放行」，传错记录也能过。
+    {
+        let data = ctx.accounts.pool.try_borrow_data()?;
+        verify_damm_pool(
+            a,
+            &ctx.accounts.token_config.mint,
+            &ctx.accounts.token_config.pool,
+            &data,
+        )?;
+    }
 
     // WSOL 通道：这一条指令里「建 → 买 → 配对 → 关」全在一笔内完成，通道不会跨账户留在链上，
     // 所以它按 config 派生（DAMM 的 add_liquidity 只认一个 payer，而配对侧 pair_ata 与
@@ -560,6 +588,7 @@ pub fn add_liquidity_vault(
     let before = ctx.accounts.pair_ata.amount;
     invoke_signed(
         &swap_ix(
+            a.disc_swap,
             ctx.accounts.damm_program.key(),
             ctx.accounts.pool_authority.key(),
             ctx.accounts.pool.key(),
@@ -623,67 +652,28 @@ pub fn add_liquidity_vault(
         &[],
     )?;
 
-    // 3. 新 position + 加流动性 + 永久锁
-    let need_new = ctx.accounts.token_config.position == Pubkey::default();
-    // 新建 position 时 NFT mint 必须由调用方现铸并签名；加到已有 position 时它只是占位。
-    require!(
-        !need_new || ctx.accounts.position_nft_mint.is_signer,
-        FairError::InvalidParameter
+    // 3. 加流动性 + 永久锁。
+    //    position 恒为 bind_pool 时写下的那一个：`bind_pool` 一次就把 pool / position /
+    //    position_nft 全部落库，而本指令要求 `token_config.pool != default`，
+    //    所以「现场新建 position」这条分支永远不会被执行（原来那一段是死代码，已删）。
+    //    删掉它还顺带拿掉了 position_nft_mint 必须签名的要求 —— 少一个可被利用的入口。
+    require_keys_eq!(
+        ctx.accounts.position.key(),
+        ctx.accounts.token_config.position,
+        FairError::InvalidPosition
     );
-    if !need_new {
-        // 复用仓必须是白名单里绑定的那一个。不比对的话，调用方塞一个自己的仓进来，
-        // 这 5 SOL 就加进了别人的仓，永久锁还锁在别人的仓上——金库的钱直接变礼送。
-        require_keys_eq!(
-            ctx.accounts.position.key(),
-            ctx.accounts.token_config.position,
-            FairError::InvalidPosition
-        );
-        require_keys_eq!(
-            ctx.accounts.position_nft_mint.key(),
-            ctx.accounts.token_config.position_nft,
-            FairError::InvalidPosition
-        );
-    }
-    if need_new {
-        let mut data = Vec::with_capacity(8);
-        data.extend_from_slice(&CREATE_POSITION_DISC);
-        invoke_signed(
-            &rix(
-                ctx.accounts.damm_program.key(),
-                data,
-                vec![
-                    AccountMeta::new_readonly(ctx.accounts.config.key(), false),
-                    AccountMeta::new(ctx.accounts.position_nft_mint.key(), true),
-                    AccountMeta::new(ctx.accounts.position_nft_account.key(), false),
-                    AccountMeta::new(ctx.accounts.pool.key(), false),
-                    AccountMeta::new(ctx.accounts.position.key(), false),
-                    AccountMeta::new_readonly(ctx.accounts.pool_authority.key(), false),
-                    AccountMeta::new(ctx.accounts.payer.key(), true),
-                    AccountMeta::new_readonly(ctx.accounts.nft_token_program.key(), false),
-                    AccountMeta::new_readonly(anchor_lang::system_program::ID, false),
-                    AccountMeta::new_readonly(ctx.accounts.event_authority.key(), false),
-                    AccountMeta::new_readonly(ctx.accounts.damm_program.key(), false),
-                ],
-            ),
-            &[
-                ctx.accounts.payer.to_account_info(),
-                ctx.accounts.config.to_account_info(),
-                ctx.accounts.position_nft_mint.to_account_info(),
-                ctx.accounts.position_nft_account.to_account_info(),
-                ctx.accounts.pool.to_account_info(),
-                ctx.accounts.position.to_account_info(),
-                ctx.accounts.pool_authority.to_account_info(),
-                ctx.accounts.nft_token_program.to_account_info(),
-                ctx.accounts.system_program.to_account_info(),
-                ctx.accounts.event_authority.to_account_info(),
-                ctx.accounts.damm_program.to_account_info(),
-            ],
-            signer,
-        )?;
-    }
+    require_keys_eq!(
+        ctx.accounts.position_nft_mint.key(),
+        ctx.accounts.token_config.position_nft,
+        FairError::InvalidPosition
+    );
+
+    // 配对账本的起点：这一档留作配对的 wSOL 实际有多少（含别人预先塞进来的余额，
+    // 因此下面的「用掉多少」用差值算，不会被预充值干扰）。
+    let (_pair_mint, pair_before) = vault_mint_and_amount(&ctx.accounts.wsol_ata)?;
 
     let mut data = Vec::with_capacity(8 + 16 + 8 + 8);
-    data.extend_from_slice(&ADD_LIQUIDITY_DISC);
+    data.extend_from_slice(&ctx.accounts.allowed_damm.disc_add_liquidity);
     data.extend_from_slice(&liquidity_delta.to_le_bytes());
     data.extend_from_slice(&token_a_max.to_le_bytes());
     data.extend_from_slice(&token_b_max.to_le_bytes());
@@ -727,11 +717,23 @@ pub fn add_liquidity_vault(
         signer,
     )?;
 
-    // 永久锁：新建 position 锁首笔，后续每次加池也把新增部分锁进去，
-    // 保证 liq_vault 加进来的流动性永远不回到任何人手里。
+    // 配对侧只做上限校验：用掉的 wSOL 不能超过这一档拨给配对的预算。
+    // 不设「至少用掉多少」的地板 —— 没用完的部分由第 4 步原路关账退回 liq_vault，
+    // 钱没有离开自己的金库，多一个硬地板只会把「小额加池」这类合法调用一起拒掉
+    // （2026-12-09 首次回归就是这么撞上 6041 的：delta 很小、配对几乎没花）。
+    {
+        let (_pair_mint, pair_after) = vault_mint_and_amount(&ctx.accounts.wsol_ata)?;
+        let used_pair = pair_before
+            .checked_sub(pair_after)
+            .ok_or(FairError::MathOverflow)?;
+        require!(used_pair <= keep_part, FairError::InvalidParameter);
+    }
+
+    // 永久锁：每次加池都把新增部分锁进去，保证 liq_vault 加进来的流动性
+    // 永远不回到任何人手里（position 与 NFT 都在 bind_pool 时落库，这里不再回写）。
     {
         let mut data = Vec::with_capacity(8 + 16);
-        data.extend_from_slice(&PERMANENT_LOCK_DISC);
+        data.extend_from_slice(&ctx.accounts.allowed_damm.disc_permanent_lock);
         data.extend_from_slice(&liquidity_delta.to_le_bytes());
         invoke_signed(
             &rix(
@@ -756,12 +758,6 @@ pub fn add_liquidity_vault(
             ],
             signer,
         )?;
-
-        let tc = &mut ctx.accounts.token_config;
-        if need_new {
-            tc.position = ctx.accounts.position.key();
-            tc.position_nft = ctx.accounts.position_nft_mint.key();
-        }
     }
 
     // 4. 通道收尾：没用完的配对预算（wSOL）与租金一起关账退回 liq_vault。
@@ -840,7 +836,10 @@ pub struct ClaimPoolFee<'info> {
     )]
     pub pair_ata: InterfaceAccount<'info, TokenAccount>,
 
-    #[account(seeds = [ALLOWED_DAMM_SEED, damm_program.key().as_ref()], bump = allowed_damm.bump)]
+    #[account(
+        seeds = [ALLOWED_DAMM_SEED, damm_program.key().as_ref(), allowed_damm.migration_config.as_ref()],
+        bump = allowed_damm.bump
+    )]
     pub allowed_damm: Account<'info, AllowedDamm>,
 
     /// CHECK: 外部 AMM 程序
@@ -884,12 +883,23 @@ pub fn claim_pool_fee(ctx: Context<ClaimPoolFee>) -> Result<()> {
     );
 
     let a = &ctx.accounts.allowed_damm;
-    require!(a.active, FairError::DammNotAllowed);
+    // 老币运营不受白名单开关影响（`active` 只管新注册；全局急停用 `paused`）。
     require_keys_eq!(
         ctx.accounts.damm_program.key(),
         a.program,
         FairError::DammNotAllowed
     );
+    // 传进来的是哪条白名单记录，池就必须是那条记录的 config 派生出来的 ——
+    // 与 bind / 回购 / 加池共用同一条规则，传错 config 必然在这里挂掉。
+    {
+        let data = ctx.accounts.pool.try_borrow_data()?;
+        verify_damm_pool(
+            a,
+            &ctx.accounts.token_config.mint,
+            &ctx.accounts.token_config.pool,
+            &data,
+        )?;
+    }
 
     // WSOL 通道：必须是这枚币自己的 ATA（(token_config, WSOL) 唯一确定），
     // 不再借用 config 名下全平台共用的那一个。
@@ -936,7 +946,7 @@ pub fn claim_pool_fee(ctx: Context<ClaimPoolFee>) -> Result<()> {
     let signer_groups: [&[&[u8]]; 1] = if is_mother { [cfg_seeds] } else { [tc_seeds] };
 
     let mut data = Vec::with_capacity(8);
-    data.extend_from_slice(&CLAIM_POSITION_FEE_DISC);
+    data.extend_from_slice(&ctx.accounts.allowed_damm.disc_claim_fee);
     invoke_signed(
         &rix(
             ctx.accounts.damm_program.key(),

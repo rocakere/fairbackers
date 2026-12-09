@@ -9,6 +9,8 @@ pub struct InitConfigArgs {
     pub dev_beneficiary: Pubkey,
     pub ops_owner: Pubkey,
     pub dividend_authority: Pubkey,
+    /// 回购执行人（keeper 热钥）。与 ops_owner（运营金库收款的多签）是两个角色。
+    pub ops: Pubkey,
 }
 
 #[derive(Accounts)]
@@ -91,7 +93,8 @@ pub fn initialize_config(ctx: Context<InitializeConfig>, args: InitConfigArgs) -
     require!(
         args.dev_beneficiary != Pubkey::default()
             && args.ops_owner != Pubkey::default()
-            && args.dividend_authority != Pubkey::default(),
+            && args.dividend_authority != Pubkey::default()
+            && args.ops != Pubkey::default(),
         FairError::InvalidParameter
     );
 
@@ -118,6 +121,7 @@ pub fn initialize_config(ctx: Context<InitializeConfig>, args: InitConfigArgs) -
     config.dividend_outstanding = 0;
     config.paused = false;
     config.bump = ctx.bumps.config;
+    config.ops = args.ops;
 
     Ok(())
 }
@@ -173,5 +177,14 @@ pub fn set_ops_owner(ctx: Context<AdminOnly>, new_owner: Pubkey) -> Result<()> {
 
 pub fn set_paused(ctx: Context<AdminOnly>, paused: bool) -> Result<()> {
     ctx.accounts.config.paused = paused;
+    Ok(())
+}
+
+/// 轮换回购执行人。回购是唯一一条「按自己的时机花金库钱」的路径，
+/// 热钥丢了不会伤到任何人的本金（钱只能买母币销毁、转不走），但停摆会耽误销毁节奏，
+/// 所以留一个 admin 两步之外的即时换人权，与 `set_ops_owner` 同级。
+pub fn set_ops(ctx: Context<AdminOnly>, new_ops: Pubkey) -> Result<()> {
+    require!(new_ops != Pubkey::default(), FairError::InvalidParameter);
+    ctx.accounts.config.ops = new_ops;
     Ok(())
 }

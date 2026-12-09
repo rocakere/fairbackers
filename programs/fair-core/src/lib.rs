@@ -51,6 +51,10 @@ pub mod fair_core {
         instructions::admin::set_paused(ctx, paused)
     }
 
+    pub fn set_ops(ctx: Context<AdminOnly>, new_ops: Pubkey) -> Result<()> {
+        instructions::admin::set_ops(ctx, new_ops)
+    }
+
     // ---------- 铸造 ----------
     pub fn create_mother_mint(ctx: Context<CreateMotherMint>, meta: TokenMeta) -> Result<()> {
         instructions::mint::create_mother_mint(ctx, meta)
@@ -75,8 +79,8 @@ pub mod fair_core {
         instructions::whitelist::set_curve_active(ctx, active)
     }
 
-    pub fn allow_damm(ctx: Context<AllowDamm>) -> Result<()> {
-        instructions::whitelist::allow_damm(ctx)
+    pub fn allow_damm(ctx: Context<AllowDamm>, args: AllowDammArgs) -> Result<()> {
+        instructions::whitelist::allow_damm(ctx, args)
     }
 
     pub fn set_damm_active(ctx: Context<ToggleDamm>, active: bool) -> Result<()> {

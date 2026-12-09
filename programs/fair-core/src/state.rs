@@ -38,6 +38,11 @@ pub struct Config {
     pub dividend_outstanding: u64,
     pub paused: bool,
     pub bump: u8,
+    /// 回购执行人（keeper 热钥）。只有它能调 `burn_buyback`：
+    /// 回购是「按市价买母币销毁」，本身没有价值外流的口子，但**什么时候买、一次买多少**
+    /// 如果对外可预测，就会被人在前面挂着卖单吃价差。改成单签执行后，外部看不到下一笔的时点。
+    /// 追加在结构体末尾，不动既有字段的任何偏移。
+    pub ops: Pubkey,
 }
 
 /// 子币 85% 的三个出口。发币时锁定，之后不可改。
@@ -138,6 +143,11 @@ pub struct AllowedCurve {
 }
 
 /// DAMM 程序白名单。
+///
+/// 一条记录 = 一代「cp-amm 布局 + 迁移配置」。所有偏移、预期费率、CPI 判别子都在这里登记，
+/// 代码里一个都不写死：外部程序换布局时，动作是「建新 config → 新增一条记录 → 新币走新记录」，
+/// 老记录照旧跑老币，合约字节码不动、升级权可以永久放弃。
+/// 这正是版本0 的死因：它把外部地址写死在代码里，合约弃权后外部一变就整体停摆。
 #[account]
 #[derive(InitSpace)]
 pub struct AllowedDamm {
@@ -145,6 +155,33 @@ pub struct AllowedDamm {
     /// 曲线毕业时迁进的那张 DAMM 配置。用它 + 本币/WSOL 派生迁移目标池，`bind_pool`
     /// 强比对，防止把币绑到别人自建的 DAMM 池上——那样自动加池的 SOL 会流进别人的池。
     pub migration_config: Pubkey,
+
+    // ----- 池账户布局（登记时由 admin 填写，全部强制非零） -----
+    pub pool_cliff_fee_off: u16,
+    pub pool_token_a_mint_off: u16,
+    pub pool_token_b_mint_off: u16,
+    pub pool_token_a_vault_off: u16,
+    pub pool_token_b_vault_off: u16,
+    pub pool_collect_fee_mode_off: u16,
+    pub pool_creator_off: u16,
+
+    // ----- position 账户布局 -----
+    pub position_pool_off: u16,
+    pub position_locked_liq_off: u16,
+
+    // ----- 经济口径 -----
+    /// 这一代池子应有的费率分子（1e9 记 100%）。迁移建池时由我们自己的 DBC 表
+    /// （`migratedPoolFee`）写进池，与 cp-amm 的 config 无关，所以校验点在池账户上。
+    pub expected_pool_fee: u64,
+    /// `collect_fee_mode` 这一代应取的字节值（迁移池恒为 OnlyB）。
+    pub collect_fee_mode_only_b: u8,
+
+    // ----- CPI 判别子（指令 ABI 部分；账户顺序仍由代码决定，属协议级升级） -----
+    pub disc_swap: [u8; 8],
+    pub disc_add_liquidity: [u8; 8],
+    pub disc_permanent_lock: [u8; 8],
+    pub disc_claim_fee: [u8; 8],
+
     pub active: bool,
     pub bump: u8,
 }

@@ -1,10 +1,10 @@
 use anchor_lang::prelude::*;
-use anchor_spl::token_interface::{Mint, TokenAccount, TokenInterface};
+use anchor_spl::token_interface::{Mint, TokenInterface};
 
 use crate::constants::*;
 use crate::errors::FairError;
 use crate::state::{AllowedCurve, AllowedDamm, Config, TokenConfig};
-use crate::utils::{pubkey_at, u128_at, u64_at};
+use crate::utils::{pubkey_at, u128_at, u64_at, verify_damm_pool};
 
 /// 曲线池形状校验：注册与迁移两处共用同一套判定，避免「注册时按一种算法、运行时按另一种」。
 /// 偏移全部来自白名单那一行，且 `allow_curve` 已强制每一项非零 —— 没有「这一项不校验」的开关。
@@ -74,18 +74,18 @@ pub fn verify_curve_pool(
     //    曲线程序把表里的 preMigrationTokenSupply（1e15）一次性铸进 base vault，并全额计入
     //    base_reserve；5%（母币）此刻也躺在里面，只是曲线数学上走不到它（曲线只卖 6.5 亿）。
     //    到迁移才分家：3 亿进 DAMM 永久锁，5000 万留作 leftover 由 withdraw_leftover 提走。
-    //    所以这里既不能减 leftover，也不能容忍池子已经被人买过——严格相等同时证明
-    //    「注册发生在建池后、首笔交易前」，抢跑交易过的池子直接挡在门外。
+    //    这里只校验上界（`> 0 && <= 总量`）：池地址本身已是 PDA 派生的硬锚（上面第 3 步），
+    //    严格相等反而会制造一个致命窗口 —— 建池、转 creator、注册是三笔交易，
+    //    中间被任何人插一笔买入，这个池子就永远注册不了、发射彻底卡死。
     {
         let base_reserve = u64_at(pool_data, a.pool_base_reserve_off as usize)?;
-        // 只做「不超过总量」的上界校对，不再要求与总量严格相等。
-        // 池地址本身已是 PDA 派生的硬锚（上面第 3 步），这才是防换池的主证据；
-        // 而严格相等会制造一个致命窗口：建池、转 creator、注册是三笔交易，
-        // 中间被任何人插一笔买入，这个池子就永远注册不了、发射彻底卡死。
         require!(
             base_reserve > 0 && base_reserve <= TOKEN_TOTAL_SUPPLY,
             FairError::CurveShapeMismatch
         );
+        // 不对「池子已经卖过多少」设门槛：注册与建池是两笔交易，任何门槛都会让
+        // 「晚一步注册」的币直接作废，而抢跑本来也拦不住（池子公开可买）。
+        // 地址锚 + 形状校验已足够证明「这就是 DBC 从这张表为本币建的那个池」。
     }
 
     Ok(())
@@ -123,7 +123,7 @@ pub struct BindPool<'info> {
     pub mint: InterfaceAccount<'info, Mint>,
 
     #[account(
-        seeds = [ALLOWED_DAMM_SEED, damm_program.key().as_ref()],
+        seeds = [ALLOWED_DAMM_SEED, damm_program.key().as_ref(), allowed_damm.migration_config.as_ref()],
         bump = allowed_damm.bump
     )]
     pub allowed_damm: Account<'info, AllowedDamm>,
@@ -175,9 +175,11 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
     let mint_key = ctx.accounts.mint.key();
     let (mint_a, holder_a) = token_account_mint_holder(&ctx.accounts.vault_a)?;
     let (mint_b, holder_b) = token_account_mint_holder(&ctx.accounts.vault_b)?;
-    let a_ok = mint_a == mint_key && mint_b == WSOL_MINT;
-    let b_ok = mint_a == WSOL_MINT && mint_b == mint_key;
-    require!(a_ok || b_ok, FairError::CurveShapeMismatch);
+    // 只认一个朝向：vault_a 必须是本币、vault_b 必须是 WSOL（与下面池账户数据的断言同一口径）。
+    require!(
+        mint_a == mint_key && mint_b == WSOL_MINT,
+        FairError::CurveShapeMismatch
+    );
     // 金库的持有者分两种：
     //   DBC 曲线池 —— 金库由池账户本身持有；
     //   DAMM v2 池 —— 金库由该程序的 pool_authority PDA 持有（池不持有）。
@@ -218,7 +220,7 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
     {
         let data = ctx.accounts.position.try_borrow_data()?;
         require_keys_eq!(
-            pubkey_at(&data, DAMM_POSITION_POOL_OFF)?,
+            pubkey_at(&data, a.position_pool_off as usize)?,
             ctx.accounts.pool.key(),
             FairError::InvalidPosition
         );
@@ -226,7 +228,7 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
         // 一个空仓（permanent_locked_liquidity = 0）也能通过地址校验，绑上去之后
         // `add_liquidity_vault` 注进来的流动性立刻能被 creator 撤走，"永久锁"就成了一句空话。
         require!(
-            u128_at(&data, DAMM_POSITION_LOCKED_LIQ_OFF)? > 0,
+            u128_at(&data, a.position_locked_liq_off as usize)? > 0,
             FairError::InvalidPosition
         );
     }
@@ -285,54 +287,43 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
         let (dbc_authority, _) =
             Pubkey::find_program_address(&[DBC_POOL_AUTHORITY_SEED], &dbc_program);
 
-        // 两个 mint 的先后不在本程序里假设：链上池可能是 (本币, WSOL)，也可能反过来
-        // （取决于 AMM 建池时怎么排），所以两种顺序都派生一次，命中任一即通过。
-        // 地址仍由 (迁移配置, 本币, WSOL) 唯一确定，顺序不给出任何可乘之机。
-        let derive_pool = |first: &Pubkey, second: &Pubkey| {
-            Pubkey::find_program_address(
-                &[
-                    DAMM_POOL_SEED,
-                    a.migration_config.as_ref(),
-                    first.as_ref(),
-                    second.as_ref(),
-                ],
-                &a.program,
-            )
-            .0
-        };
+        // 池子的两个 mint 只认一个方向：token_a = 本币、token_b = WSOL。
+        // 本地链上实测母池 7hApgAoogPVuPhUFGKdVU8yTYsMrnzMoTeH1Cyd84hrc 正是这个朝向，
+        // 而 `burn_buyback` / `add_liquidity_vault` 的 swap 里 mint_a / mint_b 是写死的
+        // （a = 本币、b = WSOL）。原来两种顺序都放行，等于给「能绑上、绑上之后三条指令全废」
+        // 留了一条分支 —— 收紧成单向，坏分支从源头消失。
         let pool_key = ctx.accounts.pool.key();
+        let data = ctx.accounts.pool.try_borrow_data()?;
+        // 规则与 claim_pool_fee / burn_buyback / add_liquidity_vault 共用同一个函数：
+        // 传进来的这条白名单记录是哪张 config，池就必须是那张 config 派生出来的；
+        // 顺带对一次迁移后的 0.5% 费率。
+        verify_damm_pool(a, &mint_key, &pool_key, &data)?;
+
+        let token_a = pubkey_at(&data, a.pool_token_a_mint_off as usize)?;
+        let token_b = pubkey_at(&data, a.pool_token_b_mint_off as usize)?;
         require!(
-            derive_pool(&mint_key, &WSOL_MINT) == pool_key
-                || derive_pool(&WSOL_MINT, &mint_key) == pool_key,
+            token_a == mint_key && token_b == WSOL_MINT,
             FairError::CurveShapeMismatch
         );
-
-        let data = ctx.accounts.pool.try_borrow_data()?;
-        let token_a = pubkey_at(&data, DAMM_POOL_TOKEN_A_MINT_OFF)?;
-        let token_b = pubkey_at(&data, DAMM_POOL_TOKEN_B_MINT_OFF)?;
-        let pair_ok = (token_a == mint_key && token_b == WSOL_MINT)
-            || (token_a == WSOL_MINT && token_b == mint_key);
-        require!(pair_ok, FairError::CurveShapeMismatch);
         // 传入的两个金库必须是池里登记的那两个，不是「mint 对得上的任意代币账户」。
         // 后面 `claim_pool_fee` / `add_liquidity_vault` 都靠这两个地址做 CPI 目标，
         // 绑错一次，钱就会转进别人准备好的同名 mint 账户。
-        {
-            let pool_vault_a = pubkey_at(&data, DAMM_POOL_TOKEN_A_VAULT_OFF)?;
-            let pool_vault_b = pubkey_at(&data, DAMM_POOL_TOKEN_B_VAULT_OFF)?;
-            if token_a == mint_key {
-                require_keys_eq!(ctx.accounts.vault_a.key(), pool_vault_a, FairError::VaultMismatch);
-                require_keys_eq!(ctx.accounts.vault_b.key(), pool_vault_b, FairError::VaultMismatch);
-            } else {
-                require_keys_eq!(ctx.accounts.vault_b.key(), pool_vault_a, FairError::VaultMismatch);
-                require_keys_eq!(ctx.accounts.vault_a.key(), pool_vault_b, FairError::VaultMismatch);
-            }
-        }
+        require_keys_eq!(
+            ctx.accounts.vault_a.key(),
+            pubkey_at(&data, a.pool_token_a_vault_off as usize)?,
+            FairError::VaultMismatch
+        );
+        require_keys_eq!(
+            ctx.accounts.vault_b.key(),
+            pubkey_at(&data, a.pool_token_b_vault_off as usize)?,
+            FairError::VaultMismatch
+        );
         require!(
-            data.get(DAMM_POOL_COLLECT_FEE_MODE_OFF).copied() == Some(DAMM_COLLECT_FEE_MODE_ONLY_B),
+            data.get(a.pool_collect_fee_mode_off as usize).copied() == Some(a.collect_fee_mode_only_b),
             FairError::CurveShapeMismatch
         );
         require_keys_eq!(
-            pubkey_at(&data, DAMM_POOL_CREATOR_OFF)?,
+            pubkey_at(&data, a.pool_creator_off as usize)?,
             dbc_authority,
             FairError::CurveShapeMismatch
         );

@@ -108,12 +108,9 @@ pub struct SplitChildFees<'info> {
     pub liq_vault: UncheckedAccount<'info>,
 
     /// CHECK: 85% 的去处。Creator 模式即创作者本人；MotherLiquidity 模式即加池金库；
-    /// External 模式为外接程序的 fair_exit 轨道 PDA。三种情况都由指令内强比对。
+    /// External 模式为 creator 建币时指定的那个外部地址（只做地址比对）。三种情况都由指令内强比对。
     #[account(mut)]
     pub creator_dest: UncheckedAccount<'info>,
-
-    /// CHECK: 仅 External 模式需要，作为被通知的外接程序
-    pub exit_program: Option<UncheckedAccount<'info>>,
 }
 
 pub fn split_child_fees(ctx: Context<SplitChildFees>) -> Result<()> {
@@ -254,8 +251,8 @@ pub struct ClaimCurveFees<'info> {
 pub fn claim_curve_fees(ctx: Context<ClaimCurveFees>) -> Result<()> {
     require!(!ctx.accounts.config.paused, FairError::Paused);
 
+    // 老币运营不受白名单开关影响（`active` 只管新注册；全局急停用 `paused`）。
     let a = &ctx.accounts.allowed_curve;
-    require!(a.active, FairError::CurveNotAllowed);
     require_keys_eq!(
         ctx.accounts.dbc_program.key(),
         a.dbc_program,
