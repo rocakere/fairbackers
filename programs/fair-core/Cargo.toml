@@ -1,0 +1,24 @@
+[package]
+name = "fair-core"
+version = "0.1.0"
+description = "FAIR platform core program (world 6)"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "fair_core"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-idl = []
+no-log-ix-name = []
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+# 只给本地 validator 联调用：把 dev 预留的悬崖/线性缩短到 60s/600s。
+# 生产部署禁止带这个 feature（默认构建不带）。
+local-fast-vest = []
+
+[dependencies]
+anchor-lang = { version = "0.31.0", features = ["init-if-needed"] }
+anchor-spl = { version = "0.31.0", features = ["token_2022"] }

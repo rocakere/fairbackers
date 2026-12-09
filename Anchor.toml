@@ -1,0 +1,19 @@
+[toolchain]
+anchor_version = "0.31.0"
+
+[features]
+resolution = true
+skip-lint = false
+
+[programs.localnet]
+fair_core = "fairMPLfy3SzF2zXoM326YFg4K4dku3b79Nq44JJd7f"
+
+[programs.devnet]
+fair_core = "fairMPLfy3SzF2zXoM326YFg4K4dku3b79Nq44JJd7f"
+
+[registry]
+url = "https://api.apr.dev"
+
+[provider]
+cluster = "Localnet"
+wallet = "~/.config/solana/id.json"

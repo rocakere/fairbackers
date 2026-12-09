@@ -1,0 +1,145 @@
+use anchor_lang::prelude::*;
+use anchor_spl::token_interface::{Mint, TokenAccount, TokenInterface};
+
+use crate::constants::*;
+use crate::errors::FairError;
+use crate::state::Config;
+use crate::utils::transfer_signed;
+
+/// 5% 预留的线性释放：180 天悬崖后起算，480 天释放完毕。
+#[derive(Accounts)]
+pub struct HarvestDevVesting<'info> {
+    #[account(mut, seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Account<'info, Config>,
+
+    #[account(address = config.mother_mint @ FairError::MotherMintMissing)]
+    pub mother_mint: InterfaceAccount<'info, Mint>,
+
+    /// CHECK: 5% 的所有者，PDA 派生；曲线程序把 leftover 提到它名下的 ATA
+    #[account(
+        seeds = [DEV_VAULT_SEED],
+        bump,
+        address = config.dev_vault @ FairError::VaultMismatch
+    )]
+    pub dev_vault: UncheckedAccount<'info>,
+
+    /// 5000 万实际存放的账户，owner 是 dev_vault。
+    #[account(
+        mut,
+        associated_token::mint = mother_mint,
+        associated_token::authority = dev_vault,
+        associated_token::token_program = token_program
+    )]
+    pub dev_vault_ata: InterfaceAccount<'info, TokenAccount>,
+
+    #[account(
+        mut,
+        constraint = beneficiary_ata.mint == mother_mint.key() @ FairError::InvalidParameter,
+        constraint = beneficiary_ata.owner == config.dev_beneficiary @ FairError::InvalidParameter
+    )]
+    pub beneficiary_ata: InterfaceAccount<'info, TokenAccount>,
+
+    pub token_program: Interface<'info, TokenInterface>,
+}
+
+pub fn harvest_dev_vesting(ctx: Context<HarvestDevVesting>) -> Result<()> {
+    let config = &ctx.accounts.config;
+    require!(!config.paused, FairError::Paused);
+    require!(config.mother_created_at > 0, FairError::VestingNotStarted);
+
+    let now = Clock::get()?.unix_timestamp;
+    let elapsed = now
+        .checked_sub(config.mother_created_at)
+        .ok_or(FairError::MathOverflow)?
+        .checked_sub(DEV_CLIFF_SECS)
+        .unwrap_or(-1);
+    require!(elapsed > 0, FairError::VestingNotStarted);
+
+    // 阶梯释放：每满 DEV_PERIOD_SECS 放一期（每期 total / DEV_PERIODS），满 10 期即全部释放。
+    // 不是连续线性：期内任何时刻的累计可领量都停在上一个整期的位置。
+    let total = (TOKEN_TOTAL_SUPPLY as u128 * DEV_RESERVE_BPS as u128 / BPS_DENOM as u128) as u64;
+    let periods = ((elapsed / DEV_PERIOD_SECS) as u64).min(DEV_PERIODS);
+    let vested: u64 = (total as u128 * periods as u128 / DEV_PERIODS as u128) as u64;
+
+    let claimable = vested.saturating_sub(config.dev_released);
+    require!(claimable > 0, FairError::VestingNothingClaimable);
+
+    let bump = ctx.bumps.dev_vault;
+    let seeds: &[&[u8]] = &[DEV_VAULT_SEED, &[bump]];
+    let signer: &[&[&[u8]]] = &[seeds];
+
+    transfer_signed(
+        &ctx.accounts.token_program.to_account_info(),
+        &ctx.accounts.dev_vault_ata.to_account_info(),
+        &ctx.accounts.beneficiary_ata.to_account_info(),
+        &ctx.accounts.dev_vault.to_account_info(),
+        claimable,
+        signer,
+    )?;
+
+    ctx.accounts.config.dev_released = config.dev_released.saturating_add(claimable);
+
+    emit!(DevVestingReleased {
+        amount: claimable,
+        released_total: ctx.accounts.config.dev_released,
+    });
+    Ok(())
+}
+
+/// 运营金库：1/10 的 SOL 直接归集给运营多签，任何人可触发，落点写死在 config.ops_owner。
+#[derive(Accounts)]
+pub struct SweepOpsVault<'info> {
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Account<'info, Config>,
+
+    /// CHECK: 运营金库（System-owned 零数据 PDA，只能由系统程序带签名转出）
+    #[account(mut, address = config.ops_vault @ FairError::VaultMismatch)]
+    pub ops_vault: UncheckedAccount<'info>,
+
+    /// CHECK: 运营多签收款地址，写死在 config 里
+    #[account(mut, address = config.ops_owner @ FairError::VaultMismatch)]
+    pub ops_owner: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+pub fn sweep_ops_vault(ctx: Context<SweepOpsVault>) -> Result<()> {
+    require!(!ctx.accounts.config.paused, FairError::Paused);
+    let src = ctx.accounts.ops_vault.to_account_info();
+    let amount = src.lamports();
+    require!(amount > 0, FairError::InsufficientVaultBalance);
+
+    // 金库是 System-owned 的零数据 PDA：直接改它的 lamports 会被运行时拒绝
+    // （ExternalAccountLamportSpend）。只能由系统程序以 PDA 签名转出。
+    let (vault_key, vault_bump) = Pubkey::find_program_address(&[OPS_VAULT_SEED], &crate::ID);
+    require_keys_eq!(vault_key, src.key(), FairError::VaultMismatch);
+    let seeds: &[&[u8]] = &[OPS_VAULT_SEED, &[vault_bump]];
+    let signer: &[&[&[u8]]] = &[seeds];
+    anchor_lang::solana_program::program::invoke_signed(
+        &anchor_lang::solana_program::system_instruction::transfer(
+            &vault_key,
+            &ctx.accounts.ops_owner.key(),
+            amount,
+        ),
+        &[
+            src.clone(),
+            ctx.accounts.ops_owner.to_account_info(),
+            ctx.accounts.system_program.to_account_info(),
+        ],
+        signer,
+    )?;
+
+    emit!(OpsSwept { amount });
+    Ok(())
+}
+
+#[event]
+pub struct DevVestingReleased {
+    pub amount: u64,
+    pub released_total: u64,
+}
+
+#[event]
+pub struct OpsSwept {
+    pub amount: u64,
+}

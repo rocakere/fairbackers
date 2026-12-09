@@ -1,0 +1,26 @@
+{
+  "name": "fair-core-v1",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "description": "FAIR 发币平台 版本1（程序 fairMPLfy…）。脚本与 keeper 依赖清单，版本固定以便可复现构建。",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "bash _build-local.sh",
+    "idl": "bash _idl.sh",
+    "e2e:mother": "bash _local-3-e2e.sh",
+    "e2e:child": "bash _local-4-child.sh"
+  },
+  "dependencies": {
+    "@coral-xyz/anchor": "0.31.1",
+    "@meteora-ag/cp-amm-sdk": "1.5.1",
+    "@meteora-ag/dynamic-bonding-curve-sdk": "2.0.0",
+    "@noble/hashes": "1.8.0",
+    "@solana/spl-token": "0.4.15",
+    "@solana/spl-token-metadata": "0.1.6",
+    "@solana/web3.js": "1.99.0",
+    "bn.js": "5.2.5"
+  }
+}

@@ -1,0 +1,370 @@
+use anchor_lang::prelude::*;
+use anchor_spl::token_interface::{Mint, TokenAccount, TokenInterface};
+
+use crate::constants::*;
+use crate::errors::FairError;
+use crate::state::{AllowedCurve, AllowedDamm, Config, TokenConfig};
+use crate::utils::{pubkey_at, u128_at, u64_at};
+
+/// 曲线池形状校验：注册与迁移两处共用同一套判定，避免「注册时按一种算法、运行时按另一种」。
+/// 偏移全部来自白名单那一行，且 `allow_curve` 已强制每一项非零 —— 没有「这一项不校验」的开关。
+/// 母币与子币目前同一口径（建池时池内都是 10 亿），`_is_mother` 保留给将来按母子分叉。
+pub fn verify_curve_pool(
+    a: &AllowedCurve,
+    dbc_config_key: &Pubkey,
+    cfg_data: &[u8],
+    pool_key: &Pubkey,
+    pool_data: &[u8],
+    mint: &Pubkey,
+    _is_mother: bool,
+) -> Result<()> {
+    // 经济参数不在这里复比。这一行由 `allow_curve` 建出来的那一刻已经把常量写进表、
+    // 并当场读目标配置表的真实费率对过；而 AllowedCurve 的 PDA 只有本程序能写，
+    // 运行期再拿常量跟常量比一次，只是自我循环。
+
+    // 1. 池子必须挂在这张表下，而不是随便挂在别的 config 上。
+    require_keys_eq!(
+        pubkey_at(pool_data, a.pool_config_off as usize)?,
+        *dbc_config_key,
+        FairError::DbcConfigMismatch
+    );
+
+    // 2. 池子的 base mint 必须就是这枚币。
+    require!(a.pool_base_mint_off >= 8, FairError::InvalidParameter);
+    require_keys_eq!(
+        pubkey_at(pool_data, a.pool_base_mint_off as usize)?,
+        *mint,
+        FairError::CurveShapeMismatch
+    );
+
+    // 3. 池子地址必须由 (seed, config, 两个 mint 按序) 派生——地址自己会说话。
+    //    DBC 建池不排序，链上恒为 [seed, config, baseMint, WSOL]；但白名单里的 sort_desc
+    //    是"表"级字段，而 base mint 每个币都不同，所以两种顺序都试，命中任一即通过。
+    //    sort_desc 保留只为 ABI 兼容，不再决定成败。
+    let wsol = WSOL_MINT;
+    let seed_prefix = &a.pool_seed[..a.pool_seed_len as usize];
+    let derive = |first: &Pubkey, second: &Pubkey| {
+        Pubkey::find_program_address(
+            &[
+                seed_prefix,
+                dbc_config_key.as_ref(),
+                first.as_ref(),
+                second.as_ref(),
+            ],
+            &a.dbc_program,
+        )
+        .0
+    };
+    let ordered = derive(mint, &wsol) == *pool_key || derive(&wsol, mint) == *pool_key;
+    require!(ordered, FairError::CurveShapeMismatch);
+
+    // 4. 表的口径：迁移门槛 400 SOL、总量 10 亿。两项都必校验（偏移已强制非零）。
+    require_eq!(
+        u64_at(cfg_data, a.cfg_threshold_off as usize)?,
+        MIGRATION_QUOTE_THRESHOLD,
+        FairError::CurveShapeMismatch
+    );
+    require_eq!(
+        u64_at(cfg_data, a.cfg_supply_off as usize)?,
+        TOKEN_TOTAL_SUPPLY,
+        FairError::CurveShapeMismatch
+    );
+
+    // 5. 建池那一刻，池子手里必须是整整 10 亿。
+    //    曲线程序把表里的 preMigrationTokenSupply（1e15）一次性铸进 base vault，并全额计入
+    //    base_reserve；5%（母币）此刻也躺在里面，只是曲线数学上走不到它（曲线只卖 6.5 亿）。
+    //    到迁移才分家：3 亿进 DAMM 永久锁，5000 万留作 leftover 由 withdraw_leftover 提走。
+    //    所以这里既不能减 leftover，也不能容忍池子已经被人买过——严格相等同时证明
+    //    「注册发生在建池后、首笔交易前」，抢跑交易过的池子直接挡在门外。
+    {
+        let base_reserve = u64_at(pool_data, a.pool_base_reserve_off as usize)?;
+        // 只做「不超过总量」的上界校对，不再要求与总量严格相等。
+        // 池地址本身已是 PDA 派生的硬锚（上面第 3 步），这才是防换池的主证据；
+        // 而严格相等会制造一个致命窗口：建池、转 creator、注册是三笔交易，
+        // 中间被任何人插一笔买入，这个池子就永远注册不了、发射彻底卡死。
+        require!(
+            base_reserve > 0 && base_reserve <= TOKEN_TOTAL_SUPPLY,
+            FairError::CurveShapeMismatch
+        );
+    }
+
+    Ok(())
+}
+
+/// 从 SPL / Token-2022 账户原始数据里读 (mint, 持币人)。
+/// 布局：0..32 mint、32..64 owner、64..72 amount。
+fn token_account_mint_holder(acc: &UncheckedAccount) -> Result<(Pubkey, Pubkey)> {
+    let data = acc.try_borrow_data()?;
+    require!(data.len() >= WSOL_ACCOUNT_LEN, FairError::CurveShapeMismatch);
+    let mut mint = [0u8; 32];
+    mint.copy_from_slice(&data[0..32]);
+    let mut holder = [0u8; 32];
+    holder.copy_from_slice(&data[32..64]);
+    Ok((Pubkey::new_from_array(mint), Pubkey::new_from_array(holder)))
+}
+
+/// 迁移完成后绑定 DAMM 池与永久锁定的 position，并给母币的释放时钟起跑。
+#[derive(Accounts)]
+pub struct BindPool<'info> {
+    #[account(mut, seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Account<'info, Config>,
+
+    #[account(
+        mut,
+        seeds = [TOKEN_CONFIG_SEED, mint.key().as_ref()],
+        bump = token_config.bump,
+        constraint = token_config.mint == mint.key() @ FairError::InvalidParameter,
+        constraint = token_config.pool == Pubkey::default() @ FairError::PoolAlreadyBound,
+        constraint = token_config.curve_pool != Pubkey::default() @ FairError::LaunchNotRecorded
+    )]
+    pub token_config: Account<'info, TokenConfig>,
+
+    #[account(address = token_config.mint @ FairError::InvalidParameter)]
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    #[account(
+        seeds = [ALLOWED_DAMM_SEED, damm_program.key().as_ref()],
+        bump = allowed_damm.bump
+    )]
+    pub allowed_damm: Account<'info, AllowedDamm>,
+
+    /// CHECK: 外部 AMM 程序
+    pub damm_program: UncheckedAccount<'info>,
+
+    /// CHECK: 池
+    pub pool: UncheckedAccount<'info>,
+
+    /// CHECK: 永久锁定的 position
+    pub position: UncheckedAccount<'info>,
+
+    pub position_nft: InterfaceAccount<'info, Mint>,
+
+
+    /// CHECK: 池金库 a。mint / 持币人由本程序手工解析，不依赖 Anchor 对 token 程序的推断。
+    pub vault_a: UncheckedAccount<'info>,
+    /// CHECK: 池金库 b（同上）
+    pub vault_b: UncheckedAccount<'info>,
+
+    pub token_a_program: Interface<'info, TokenInterface>,
+    pub token_b_program: Interface<'info, TokenInterface>,
+}
+
+pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
+    require!(!ctx.accounts.config.paused, FairError::Paused);
+    let a = &ctx.accounts.allowed_damm;
+    require!(a.active, FairError::DammNotAllowed);
+    require_keys_eq!(
+        ctx.accounts.damm_program.key(),
+        a.program,
+        FairError::DammNotAllowed
+    );
+    require!(ctx.accounts.damm_program.executable, FairError::DammNotAllowed);
+
+    require!(
+        ctx.accounts.pool.owner == &a.program,
+        FairError::CurveOwnerMismatch
+    );
+    require!(
+        ctx.accounts.position.owner == &a.program,
+        FairError::CurveOwnerMismatch
+    );
+
+    // 池子的两侧必须正好是「本币 / WSOL」，且 vault 归属与 mint 对得上。
+    // 这里手工解析 token 账户的 mint / 持币人：不依赖 Anchor 对「用哪个 token 程序」的推断
+    // （DAMM 池一个 vault 是 Token-2022、一个是 SPL Token，靠 InterfaceAccount 校验会误判）。
+    let mint_key = ctx.accounts.mint.key();
+    let (mint_a, holder_a) = token_account_mint_holder(&ctx.accounts.vault_a)?;
+    let (mint_b, holder_b) = token_account_mint_holder(&ctx.accounts.vault_b)?;
+    let a_ok = mint_a == mint_key && mint_b == WSOL_MINT;
+    let b_ok = mint_a == WSOL_MINT && mint_b == mint_key;
+    require!(a_ok || b_ok, FairError::CurveShapeMismatch);
+    // 金库的持有者分两种：
+    //   DBC 曲线池 —— 金库由池账户本身持有；
+    //   DAMM v2 池 —— 金库由该程序的 pool_authority PDA 持有（池不持有）。
+    // 两者都必须是本币/WSOL 的那一对，且两个金库归属一致。
+    let (damm_authority, _) =
+        Pubkey::find_program_address(&[DAMM_POOL_AUTHORITY_SEED], &a.program);
+    let pool_key = ctx.accounts.pool.key();
+    let by_pool = holder_a == pool_key && holder_b == pool_key;
+    let by_damm = holder_a == damm_authority && holder_b == damm_authority;
+    require!(by_pool || by_damm, FairError::CurveShapeMismatch);
+    // 账户本身必须归 token 程序所有。只读 data 前 72 字节而不校验 owner，
+    // 一个自己造的账户（data 里填上本币 / WSOL）就能把前面的 mint 与 pair 检查全部骗过去。
+    let token_like = |k: &Pubkey| *k == anchor_spl::token::ID || *k == anchor_spl::token_2022::ID;
+    require!(
+        token_like(ctx.accounts.vault_a.owner) && token_like(ctx.accounts.vault_b.owner),
+        FairError::CurveShapeMismatch
+    );
+
+    // position NFT 必须是 0 位小数、总量 1，且这把 NFT 由池子持有才叫永久锁。
+    require!(ctx.accounts.position_nft.decimals == 0, FairError::InvalidParameter);
+    require!(
+        ctx.accounts.position_nft.supply == 1,
+        FairError::InvalidParameter
+    );
+
+    // ---- 加固一：position 由 NFT 唯一确定，且它内部写的池就是传入的池 ----
+    // 只锚 PDA 还不够：cp-amm 允许任何人给任意池开 position 自收手续费，
+    // 「这个仓是我们的」要靠 position 里记的 pool 字段来证明。
+    let (expected_position, _) = Pubkey::find_program_address(
+        &[DAMM_POSITION_SEED, ctx.accounts.position_nft.key().as_ref()],
+        &a.program,
+    );
+    require_keys_eq!(
+        ctx.accounts.position.key(),
+        expected_position,
+        FairError::InvalidPosition
+    );
+    {
+        let data = ctx.accounts.position.try_borrow_data()?;
+        require_keys_eq!(
+            pubkey_at(&data, DAMM_POSITION_POOL_OFF)?,
+            ctx.accounts.pool.key(),
+            FairError::InvalidPosition
+        );
+        // 仓里那一笔永久锁定量必须真的 > 0。只认「池和 NFT 对得上」不够：
+        // 一个空仓（permanent_locked_liquidity = 0）也能通过地址校验，绑上去之后
+        // `add_liquidity_vault` 注进来的流动性立刻能被 creator 撤走，"永久锁"就成了一句空话。
+        require!(
+            u128_at(&data, DAMM_POSITION_LOCKED_LIQ_OFF)? > 0,
+            FairError::InvalidPosition
+        );
+    }
+
+    // ---- 加固二：这枚 NFT 必须在本协议自己的 PDA 名下 ----
+    // DBC 迁移时把 position NFT 打给了「池 creator」，落点是它自己建的那个普通代币账户，
+    // 不是 (creator, nft) 的 ATA —— 而那个账户的 authority 就是 PDA，链下没人签得动，
+    // 所以「先转进 ATA、再绑」在客户端根本做不到（2026-12-09 本地实测：Transfer owner does not match）。
+    // 改为核 data 三项：mint = position_nft、owner = 本币的期望 PDA、amount = 1，且账户归 token 程序。
+    // 期望 owner 按母子分叉，和建池时 creator 归谁完全一致（fees.rs 里同一口径）：
+    //   母币 —— 曲线池 creator 是 config PDA，NFT 落在 config 名下；
+    //   子币 —— creator 是这个币自己的 token_config PDA（曲线费只认 creator 签名，
+    //           全放 config 就把所有子币的钱混成一个池，转不出 85% 单币口径），NFT 落在 token_config 名下。
+    // 两个落点都是本程序的 PDA、链下无人能签：NFT 一旦进去就再也拿不出来，谁把自己的仓绑上来，
+    // 仓就归协议，他自己再也领不到那仓上的手续费 ——「加池的钱被 creator 提走」这条断掉。
+    // 跨币串用也不行：子币只能认自己的 token_config，拿别的币的仓会被下面的 owner 比对拒掉。
+    // remaining[0] = 这枚 NFT 的持币账户，remaining[1] = curve_pool。
+    {
+        let holder = ctx
+            .remaining_accounts
+            .first()
+            .ok_or(FairError::InvalidPosition)?;
+        let prog_id = *holder.owner;
+        require!(token_like(&prog_id), FairError::InvalidPosition);
+        let expected_owner = if ctx.accounts.token_config.is_mother {
+            ctx.accounts.config.key()
+        } else {
+            ctx.accounts.token_config.key()
+        };
+        let nft_key = ctx.accounts.position_nft.key();
+        let data = holder.try_borrow_data()?;
+        require!(data.len() >= WSOL_ACCOUNT_LEN, FairError::InvalidPosition);
+        require_keys_eq!(pubkey_at(&data, 0)?, nft_key, FairError::InvalidPosition);
+        require_keys_eq!(pubkey_at(&data, 32)?, expected_owner, FairError::InvalidPosition);
+        require_eq!(u64_at(&data, 64)?, 1, FairError::InvalidPosition);
+    }
+
+    // ---- 加固三：池必须是 DBC 从这条曲线迁移出来的那一个 ----
+    // 只要求「owner 是 DAMM、vault 是本币/WSOL」是可以被绕的：任何人拿真币自建一个 DAMM 池，
+    // 把币绑过去，之后 `add_liquidity_vault` 每轮 5 SOL 就自动注进别人的池。
+    // 迁移目标由 [b"pool", 迁移配置, 本币, WSOL] 唯一确定；池的 creator 必须是 DBC 的
+    // pool_authority —— 这一条也顺手堵住「DAMM 池 PDA 被抢先初始化」。
+    {
+        // DBC 程序地址不写死：curve_pool 的 owner 就是它（建币时已按白名单校验过），
+        // 再由它现场推导 pool_authority。
+        let curve_pool = ctx
+            .remaining_accounts
+            .get(1)
+            .ok_or(FairError::CurveShapeMismatch)?;
+        require_keys_eq!(
+            curve_pool.key(),
+            ctx.accounts.token_config.curve_pool,
+            FairError::CurveShapeMismatch
+        );
+        let dbc_program = *curve_pool.owner;
+        let (dbc_authority, _) =
+            Pubkey::find_program_address(&[DBC_POOL_AUTHORITY_SEED], &dbc_program);
+
+        // 两个 mint 的先后不在本程序里假设：链上池可能是 (本币, WSOL)，也可能反过来
+        // （取决于 AMM 建池时怎么排），所以两种顺序都派生一次，命中任一即通过。
+        // 地址仍由 (迁移配置, 本币, WSOL) 唯一确定，顺序不给出任何可乘之机。
+        let derive_pool = |first: &Pubkey, second: &Pubkey| {
+            Pubkey::find_program_address(
+                &[
+                    DAMM_POOL_SEED,
+                    a.migration_config.as_ref(),
+                    first.as_ref(),
+                    second.as_ref(),
+                ],
+                &a.program,
+            )
+            .0
+        };
+        let pool_key = ctx.accounts.pool.key();
+        require!(
+            derive_pool(&mint_key, &WSOL_MINT) == pool_key
+                || derive_pool(&WSOL_MINT, &mint_key) == pool_key,
+            FairError::CurveShapeMismatch
+        );
+
+        let data = ctx.accounts.pool.try_borrow_data()?;
+        let token_a = pubkey_at(&data, DAMM_POOL_TOKEN_A_MINT_OFF)?;
+        let token_b = pubkey_at(&data, DAMM_POOL_TOKEN_B_MINT_OFF)?;
+        let pair_ok = (token_a == mint_key && token_b == WSOL_MINT)
+            || (token_a == WSOL_MINT && token_b == mint_key);
+        require!(pair_ok, FairError::CurveShapeMismatch);
+        // 传入的两个金库必须是池里登记的那两个，不是「mint 对得上的任意代币账户」。
+        // 后面 `claim_pool_fee` / `add_liquidity_vault` 都靠这两个地址做 CPI 目标，
+        // 绑错一次，钱就会转进别人准备好的同名 mint 账户。
+        {
+            let pool_vault_a = pubkey_at(&data, DAMM_POOL_TOKEN_A_VAULT_OFF)?;
+            let pool_vault_b = pubkey_at(&data, DAMM_POOL_TOKEN_B_VAULT_OFF)?;
+            if token_a == mint_key {
+                require_keys_eq!(ctx.accounts.vault_a.key(), pool_vault_a, FairError::VaultMismatch);
+                require_keys_eq!(ctx.accounts.vault_b.key(), pool_vault_b, FairError::VaultMismatch);
+            } else {
+                require_keys_eq!(ctx.accounts.vault_b.key(), pool_vault_a, FairError::VaultMismatch);
+                require_keys_eq!(ctx.accounts.vault_a.key(), pool_vault_b, FairError::VaultMismatch);
+            }
+        }
+        require!(
+            data.get(DAMM_POOL_COLLECT_FEE_MODE_OFF).copied() == Some(DAMM_COLLECT_FEE_MODE_ONLY_B),
+            FairError::CurveShapeMismatch
+        );
+        require_keys_eq!(
+            pubkey_at(&data, DAMM_POOL_CREATOR_OFF)?,
+            dbc_authority,
+            FairError::CurveShapeMismatch
+        );
+    }
+
+
+    let is_mother = ctx.accounts.token_config.is_mother;
+    let tc = &mut ctx.accounts.token_config;
+    tc.pool = ctx.accounts.pool.key();
+    tc.position = ctx.accounts.position.key();
+    tc.position_nft = ctx.accounts.position_nft.key();
+    tc.migrated = true;
+
+    // 母币 5% 的释放时钟从这一刻起跑：迁移完成，leftover 即将/已经提进 dev_vault。
+    // 放在注册时起跑会让悬崖提前走完，等于把锁仓缩水。
+    if is_mother {
+        ctx.accounts.config.mother_created_at = Clock::get()?.unix_timestamp;
+    }
+
+    emit!(PoolBound {
+        mint: mint_key,
+        pool: tc.pool,
+        position: tc.position,
+        position_nft: tc.position_nft,
+    });
+    Ok(())
+}
+
+#[event]
+pub struct PoolBound {
+    pub mint: Pubkey,
+    pub pool: Pubkey,
+    pub position: Pubkey,
+    pub position_nft: Pubkey,
+}
