@@ -11,7 +11,7 @@ use crate::constants::*;
 use crate::errors::FairError;
 use crate::instructions::fees::ensure_ata;
 use crate::state::{AllowedDamm, Config, TokenConfig};
-use crate::utils::{burn_signed, close_account_signed, move_lamports, verify_damm_pool};
+use crate::utils::{burn_signed, close_account_signed, damm_pool_min_out, move_lamports, verify_damm_pool};
 
 // ---------- 外部程序指令判别子 ----------
 // 不再写死在代码里：四条判别子随白名单记录一起登记（`AllowedDamm::disc_*`），
@@ -91,31 +91,9 @@ fn vault_mint_and_amount(vault: &UncheckedAccount) -> Result<(Pubkey, u64)> {
     Ok((Pubkey::new_from_array(mint), u64::from_le_bytes(amt)))
 }
 
-/// 金库出钱时的链上滑点地板：不信任调用方传入的 min_out。
-/// 用池子当前两个金库的真实余额算恒定乘积的理论输出，再打 `MAX_SLIPPAGE_BPS` 折扣。
-fn onchain_min_out(
-    vault_a: &UncheckedAccount,
-    vault_b: &UncheckedAccount,
-    amount_in: u64,
-    slip_bps: u64,
-) -> Result<u64> {
-    let (mint_a, amt_a) = vault_mint_and_amount(vault_a)?;
-    let (mint_b, amt_b) = vault_mint_and_amount(vault_b)?;
-    let (sol_res, token_res) = if mint_a == WSOL_MINT {
-        (amt_a, amt_b)
-    } else if mint_b == WSOL_MINT {
-        (amt_b, amt_a)
-    } else {
-        return err!(FairError::PoolNotBound);
-    };
-    require!(sol_res > 0 && token_res > 0 && amount_in > 0, FairError::InvalidParameter);
-    let theory = (token_res as u128)
-        .checked_mul(amount_in as u128)
-        .ok_or(FairError::MathOverflow)?
-        / ((sol_res as u128) + (amount_in as u128));
-    let floor = theory * (10_000u128 - slip_bps as u128) / 10_000u128;
-    u64::try_from(floor).map_err(|_| error!(FairError::MathOverflow))
-}
+/// 2026-12-10 第三轮复核后删除：按 vault 余额算恒定乘积的方案可被
+/// 「往 vault 里转一笔币」直接操纵，报价地板改为读池内状态
+/// （`utils::damm_pool_min_out`）。`vault_mint_and_amount` 保留给别处读通道账户用。
 
 // ---------------------------------------------------------------- 回购销毁
 
@@ -282,11 +260,22 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
         &[],
     )?;
 
-    // 回购不吃链上滑点地板：地板一旦卡住，池子价格只要偏离 3%，这一笔就永远做不出去，
-    // 等于把销毁整个停掉。现在的约束换成「只有 config.ops 能调 + 单笔 ≤ 5 SOL」：
-    // 时点不可预测、单笔金额硬顶，即使买在短时高位，损失也只是 5 SOL 以内的一部分价差，
-    // 不会出现「要么不做、要么全做」的二元困境。min_fair_out 仍由调用方给，链上照做下限校验。
-    let min_out = min_fair_out;
+    // 回购的链上滑点地板（2026-12-10 红字决定：恢复，容差 10%）。
+    // 2026-12-10 第三轮复核指出：原来按两个 vault 的余额做恒定乘积，而 vault 余额
+    // 任何人转一笔币就能改，地板等于没有。现在改成读池账户自己的 sqrt_price +
+    // liquidity 现算（见 utils::damm_pool_min_out），捐赠动不了这两个字段。
+    // 约束仍是三层叠加：只有 config.ops 能调 + 单笔 ≤ 5 SOL + 链上地板 10%，
+    // 调用方给的 min_fair_out 只能在这个地板之上加严。
+    let min_out = {
+        let pool_data = ctx.accounts.pool.try_borrow_data()?;
+        damm_pool_min_out(
+            &ctx.accounts.allowed_damm,
+            &pool_data,
+            amount,
+            BUYBACK_SLIPPAGE_BPS,
+        )?
+    }
+    .max(min_fair_out);
 
     // 2. wSOL → 母币，直接进 config 的母币 ATA
     //    通道账户归 token_config，DAMM 的 swap 又会把「payer」当成输入账户的 authority，
@@ -554,13 +543,18 @@ pub fn add_liquidity_vault(
     let keep_part = sol_amount.saturating_sub(buy_part);
     require!(buy_part > 0 && keep_part > 0, FairError::InvalidParameter);
 
-    // 买这一半同样用地板：链上自算，调用方给的 min_fair_out 只能加严。
-    let min_out = onchain_min_out(
-        &ctx.accounts.token_a_vault,
-        &ctx.accounts.token_b_vault,
-        buy_part,
-        MAX_SLIPPAGE_BPS,
-    )?
+    // 买这一半同样用地板：与回购同一个函数（读池内 sqrt_price + liquidity），
+    // 调用方给的 min_fair_out 只能加严。加池是无许可调用、可以前置组合，
+    // 所以这里尤其不能再用 vault 余额当价格。
+    let min_out = {
+        let pool_data = ctx.accounts.pool.try_borrow_data()?;
+        damm_pool_min_out(
+            &ctx.accounts.allowed_damm,
+            &pool_data,
+            buy_part,
+            MAX_SLIPPAGE_BPS,
+        )?
+    }
     .max(min_fair_out);
     require!(min_out > 0, FairError::InvalidParameter);
 
@@ -717,16 +711,30 @@ pub fn add_liquidity_vault(
         signer,
     )?;
 
-    // 配对侧只做上限校验：用掉的 wSOL 不能超过这一档拨给配对的预算。
-    // 不设「至少用掉多少」的地板 —— 没用完的部分由第 4 步原路关账退回 liq_vault，
-    // 钱没有离开自己的金库，多一个硬地板只会把「小额加池」这类合法调用一起拒掉
-    // （2026-12-09 首次回归就是这么撞上 6041 的：delta 很小、配对几乎没花）。
+    // 配对侧：上限与下限一起校验（2026-12-10 红字决定：加下限，阈值 90%）。
+    // 上限：用掉的 wSOL 不能超过这一档拨给配对的预算，没用完的部分第 4 步原路退回 liq_vault。
+    // 下限：配对预算必须真正用掉至少 90%，否则就是「只买不配」——传一个 delta = 1 的调用
+    // 也能让合约先吃掉 2.5 SOL 的买盘，买到的 FAIR 停在 config 的 ATA 里等下一轮，
+    // 白皮书写的「链上不存在买了还没加的中间态」就不成立。
+    // 阈值取 90% 而不是 95%：keeper 按配对预算的 97% 报价，扣掉池费与取整后还有余量，
+    // 3% 的报价容忍也要留空间；90% 已经足以把 delta 极小这类调用拒掉。
+    // 之前 6041 的那次回归，是用例传的 delta 与 5 SOL 档位不匹配，属于用例不合口径，
+    // 地板机制本身在买入侧（:557 起）一直是有且能过的。
     {
         let (_pair_mint, pair_after) = vault_mint_and_amount(&ctx.accounts.wsol_ata)?;
         let used_pair = pair_before
             .checked_sub(pair_after)
             .ok_or(FairError::MathOverflow)?;
         require!(used_pair <= keep_part, FairError::InvalidParameter);
+        require!(
+            used_pair
+                .checked_mul(BPS_DENOM)
+                .ok_or(FairError::MathOverflow)?
+                >= keep_part
+                    .checked_mul(MIN_PAIR_USED_BPS)
+                    .ok_or(FairError::MathOverflow)?,
+            FairError::BelowThreshold
+        );
     }
 
     // 永久锁：每次加池都把新增部分锁进去，保证 liq_vault 加进来的流动性

@@ -94,6 +94,43 @@ pub const MAX_SLIPPAGE_BPS: u64 = 300;
 /// 分批发的好处是即使池子深度一时变薄，也只会有一小笔买在高位，且不会把金库一次清空。
 pub const BUYBACK_MAX_LAMPORTS: u64 = 5 * 1_000_000_000;
 
+/// 回购的链上滑点地板（bps）。逻辑与加池买入侧同一套 `onchain_min_out`：
+/// 按执行当时的池子储备现算理论输出，再打这个折扣；调用方给的 `min_fair_out` 只能更严。
+/// 取 10%（加池买入侧是 3%）：回购没有前端、没有即时重报价，容差留宽一点，
+/// 避免正常行情波动把销毁卡死；ops 热钥若在 10% 之外作恶，这一笔直接做不出去。
+pub const BUYBACK_SLIPPAGE_BPS: u64 = 1_000;
+
+/// 加池「配对预算至少真正用掉」的下限（bps）。低于这条线就是「只买不配」：
+/// 调用方传 delta = 1，合约仍会先吃掉 2.5 SOL 的买盘，白皮书的
+/// 「链上不存在买了还没加的中间态」也就不成立。
+/// 取 90% 而不是 95%：keeper 按配对预算的 97% 报价，扣池费与取整后还有余量，
+/// 3% 的报价容忍也要留出空间；90% 已足以拒掉 delta 极小这类调用。
+pub const MIN_PAIR_USED_BPS: u64 = 9_000;
+
+// ---------- cp-amm 迁移侧的写死参数（方案二） ----------
+/// 迁移后池费率在 cp-amm 池账户里的记法：1e9 记 100%，所以 0.5% = 5,000,000。
+/// 由 `FEE_BPS_POST` 直接推出来，两个常量不会再各写一个数。
+pub const DAMM_POOL_FEE_NUMERATOR: u64 = FEE_BPS_POST as u64 * (DBC_FEE_DENOMINATOR / 10_000);
+/// cp-amm v2 只收 b 侧费用的 collect_fee_mode 取值。
+pub const DAMM_COLLECT_FEE_MODE_ONLY_B: u8 = 1;
+/// 四条 CPI 的判别子写死在这里：`allow_damm` 登记时必须逐位等于常量，
+/// 管理员不能再自选「调哪条指令」（账户顺序本来就写死，这样连指令也被钉住）。
+/// 换 AMM 版本导致编号变化时，只能升级合约 —— 这一点写进 runbook 的触发条件。
+pub const DAMM_DISC_SWAP: [u8; 8] = [248, 198, 158, 145, 225, 117, 135, 200];
+pub const DAMM_DISC_ADD_LIQUIDITY: [u8; 8] = [181, 157, 89, 67, 143, 182, 52, 72];
+pub const DAMM_DISC_PERMANENT_LOCK: [u8; 8] = [165, 176, 125, 6, 231, 171, 186, 213];
+pub const DAMM_DISC_CLAIM_FEE: [u8; 8] = [180, 38, 154, 17, 133, 33, 162, 211];
+
+// ---------- cp-amm 池账户里报价用的两个字段（写死，与白名单记录无关） ----------
+// 这两个不是「布局参数」而是「报价输入」：它们决定地板算得对不对，
+// 所以不能由 admin 登记，必须钉在字节码里。偏移量由 cp-amm 官方 IDL
+// 的 Pool 结构逐字段累加得到（pool_fees 160 + 6 个 pubkey 192 + liquidity 16 …），
+// 并与已经写进 AllowedDamm 的 mint/vault/collect_fee_mode/creator 偏移互相印证：
+// 168 / 200 / 232 / 264 / 484 / 648 全部对得上。
+pub const DAMM_POOL_LIQUIDITY_OFF: usize = 360;
+pub const DAMM_POOL_SQRT_PRICE_OFF: usize = 456;
+pub const DAMM_POOL_MIN_LEN: usize = 1112;
+
 // ---------- 曲线账户形状的默认偏移 ----------
 // 仅作为 `allow_curve` 落库时的缺省值：运行期一律读 AllowedCurve，这里改了也不影响已建的表。
 // 两组偏移必须分清——2026-12-08 在 devnet 上按真实账户逐字节量过：

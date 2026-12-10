@@ -269,8 +269,15 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
     // ---- 加固三：池必须是 DBC 从这条曲线迁移出来的那一个 ----
     // 只要求「owner 是 DAMM、vault 是本币/WSOL」是可以被绕的：任何人拿真币自建一个 DAMM 池，
     // 把币绑过去，之后 `add_liquidity_vault` 每轮 5 SOL 就自动注进别人的池。
-    // 迁移目标由 [b"pool", 迁移配置, 本币, WSOL] 唯一确定；池的 creator 必须是 DBC 的
-    // pool_authority —— 这一条也顺手堵住「DAMM 池 PDA 被抢先初始化」。
+    // 迁移目标由 [b"pool", 迁移配置, 本币, WSOL] 唯一确定。
+    //
+    // 注意：**不能用 pool.creator 当防抢先的证明**。cp-amm 的 initializePool 里 creator
+    // 是非 signer 字段，调用方想填谁就填谁（第三轮复核 2026-12-10 指出，旧注释这里写错了）。
+    // 真正的保证是这三条叠加：
+    //   1) 池地址必须等于上面那个 PDA 派生值 —— 任何人无法在别的地址上造出「同名池」；
+    //   2) position NFT 的 owner 必须是本币自己的保管人（config / token_config）；
+    //   3) position 的 permanent_locked_liquidity 必须与池上登记的永久锁量一致。
+    // 抢先初始化一个 **PDA 地址** 上的池是做不到的：那个地址只能由 cp-amm 自己签出来。
     {
         // DBC 程序地址不写死：curve_pool 的 owner 就是它（建币时已按白名单校验过），
         // 再由它现场推导 pool_authority。

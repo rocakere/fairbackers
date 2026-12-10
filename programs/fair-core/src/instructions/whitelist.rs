@@ -227,17 +227,23 @@ pub fn allow_damm(ctx: Context<AllowDamm>, args: AllowDammArgs) -> Result<()> {
             && args.position_locked_liq_off > 0,
         FairError::InvalidParameter
     );
-    // 费率与判别子同样不允许「留空即跳过」：
-    // 判别子留零，CPI 必然打空；费率留零，就等于对「池费被改成 0」也放行。
+    // 费率与判别子同样不允许「管理员填什么就是什么」：
+    // A2（2026-12-10 红字决定）：迁移后 0.5% 由 `FEE_BPS_POST` 推出来的常量钉死，
+    //   池账户里按 1e9 记 100%，所以这里必须是 5,000,000；collect_fee_mode 只能是 OnlyB。
+    //   白皮书写的「迁移后 0.5% 是编译期常量、没有修改入口」从这一刻起对得上代码。
     require!(
-        args.expected_pool_fee > 0 && args.expected_pool_fee < DBC_FEE_DENOMINATOR,
+        args.expected_pool_fee == DAMM_POOL_FEE_NUMERATOR
+            && args.collect_fee_mode_only_b == DAMM_COLLECT_FEE_MODE_ONLY_B,
         FairError::InvalidParameter
     );
+    // A3 方案二（红字选定）：四条 CPI 判别子写死，登记时必须逐位等于常量。
+    //   白名单仍按 (program, migration_config) 登记，换 AMM 程序只要新增一条记录、不用升级合约；
+    //   但「调哪条指令」不再由管理员决定，调不到 remove_liquidity 这类能取走永久锁仓流动性的指令。
     require!(
-        args.disc_swap != [0u8; 8]
-            && args.disc_add_liquidity != [0u8; 8]
-            && args.disc_permanent_lock != [0u8; 8]
-            && args.disc_claim_fee != [0u8; 8],
+        args.disc_swap == DAMM_DISC_SWAP
+            && args.disc_add_liquidity == DAMM_DISC_ADD_LIQUIDITY
+            && args.disc_permanent_lock == DAMM_DISC_PERMANENT_LOCK
+            && args.disc_claim_fee == DAMM_DISC_CLAIM_FEE,
         FairError::InvalidParameter
     );
 
@@ -261,6 +267,14 @@ pub fn allow_damm(ctx: Context<AllowDamm>, args: AllowDammArgs) -> Result<()> {
     a.disc_claim_fee = args.disc_claim_fee;
     a.active = true;
     a.bump = ctx.bumps.allowed_damm;
+    // A5：登记与开关是同一层级的管理动作，两边都要留痕；
+    // 之前只有 `set_damm_active` 发事件，新增/覆盖记录在链上完全静默。
+    emit!(DammAllowed {
+        program: a.program,
+        migration_config: a.migration_config,
+        expected_pool_fee: a.expected_pool_fee,
+        collect_fee_mode_only_b: a.collect_fee_mode_only_b,
+    });
     Ok(())
 }
 
@@ -300,6 +314,14 @@ pub struct CurveToggled {
     pub dbc_program: Pubkey,
     pub dbc_config: Pubkey,
     pub active: bool,
+}
+
+#[event]
+pub struct DammAllowed {
+    pub program: Pubkey,
+    pub migration_config: Pubkey,
+    pub expected_pool_fee: u64,
+    pub collect_fee_mode_only_b: u8,
 }
 
 #[event]

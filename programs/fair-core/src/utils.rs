@@ -4,50 +4,6 @@ use anchor_lang::prelude::*;
 use anchor_lang::solana_program::instruction::{AccountMeta, Instruction};
 use anchor_lang::solana_program::program::invoke_signed;
 
-/// Token / Token-2022 基础指令编号：0..=24 与 SPL Token 保持一致。
-pub const IX_SET_AUTHORITY: u8 = 6;
-pub const IX_MINT_TO: u8 = 7;
-
-/// AuthorityType::MintTokens
-pub const AUTH_MINT_TOKENS: u8 = 0;
-/// AuthorityType::FreezeAccount
-pub const AUTH_FREEZE_ACCOUNT: u8 = 1;
-
-pub fn ix_mint_to_data(amount: u64) -> Vec<u8> {
-    let mut data = Vec::with_capacity(9);
-    data.push(IX_MINT_TO);
-    data.extend_from_slice(&amount.to_le_bytes());
-    data
-}
-
-pub fn ix_set_authority_none_data(authority_type: u8) -> Vec<u8> {
-    // discriminator + authority_type + Option::None
-    vec![IX_SET_AUTHORITY, authority_type, 0]
-}
-
-/// 铸币。authority 为 PDA，需签名种子。
-pub fn mint_to_signed<'info>(
-    token_program: &AccountInfo<'info>,
-    mint: &AccountInfo<'info>,
-    to: &AccountInfo<'info>,
-    authority: &AccountInfo<'info>,
-    amount: u64,
-    signer_seeds: &[&[&[u8]]],
-) -> Result<()> {
-    let ix = Instruction {
-        program_id: *token_program.key,
-        accounts: vec![
-            AccountMeta::new(*mint.key, false),
-            AccountMeta::new(*to.key, false),
-            AccountMeta::new_readonly(*authority.key, true),
-        ],
-        data: ix_mint_to_data(amount),
-    };
-    let infos = [mint.clone(), to.clone(), authority.clone(), token_program.clone()];
-    invoke_signed(&ix, &infos, signer_seeds)?;
-    Ok(())
-}
-
 /// 代币转账（Token / Token-2022 指令 3）。
 pub fn transfer_signed<'info>(
     token_program: &AccountInfo<'info>,
@@ -75,27 +31,6 @@ pub fn transfer_signed<'info>(
         authority.clone(),
         token_program.clone(),
     ];
-    invoke_signed(&ix, &infos, signer_seeds)?;
-    Ok(())
-}
-
-/// 弃权。authority 为 PDA，需签名种子。
-pub fn set_authority_none_signed<'info>(
-    token_program: &AccountInfo<'info>,
-    mint: &AccountInfo<'info>,
-    authority: &AccountInfo<'info>,
-    authority_type: u8,
-    signer_seeds: &[&[&[u8]]],
-) -> Result<()> {
-    let ix = Instruction {
-        program_id: *token_program.key,
-        accounts: vec![
-            AccountMeta::new(*mint.key, false),
-            AccountMeta::new_readonly(*authority.key, true),
-        ],
-        data: ix_set_authority_none_data(authority_type),
-    };
-    let infos = [mint.clone(), authority.clone(), token_program.clone()];
     invoke_signed(&ix, &infos, signer_seeds)?;
     Ok(())
 }
@@ -249,6 +184,94 @@ pub fn verify_damm_pool(
     );
 
     Ok(())
+}
+
+/// cp-amm 报价地板：按**池账户内部状态**（sqrt_price + liquidity）算这笔换出量的
+/// 保守下限，再打滑点折扣。
+///
+/// 为什么不能用两个 vault 的代币余额做恒定乘积：vault 是普通代币账户，任何人
+/// 都能往里转币。前置一笔 WSOL 转进 quote vault 就能把算出来的地板压低，
+/// 前置一笔本币转进 base vault 又能把地板抬到市价之上（正常单被拒）。
+/// 池账户里的 `sqrt_price` / `liquidity` 只能通过真实成交或加撤流动性改变，
+/// 后者需要 position NFT，前者要真金白银把价格推走，低成本操纵这条路被堵住。
+///
+/// 单区间（迁移池是全区间单一 position）恒定乘积的换出量：
+///   卖 A 换 B：`out = Δa·L·P / (L + Δa·√P)`
+///   买 A 用 B：`out = Δb·L / (√P·(L·√P + Δb))`
+/// 其中 `P = s² / 2^128`，`s` 是 Q64.64 的 sqrt_price。两式都拆成
+/// 「先除后乘」的形式，中间量都在 u128 内；极端流动性下溢出的分支退回
+/// 边际价估算（对地板而言是偏松的上界，误差被滑点折扣兜住，不会让正常单失败）。
+///
+/// 这里**故意不建模手续费**（cp-amm v2 的费是基础费加随波动变化的动态费，合约侧
+/// 算不动）。漏费只会让估算的换出量偏高 → 地板偏高，方向是 fail-closed：最坏情况
+/// 是文件资产单在剧烈波动时被拦下，绝不会按低于真实价的价格放行。
+/// 实测（本地迁移池，5 SOL）：估算量比 SDK 报价高约 2.5%，落地下板约等于真实成交
+/// 量的 92%，正好卡在「严格低于真实量」与「高于官方 10% 滑点口径」之间。
+pub fn damm_pool_min_out(
+    allowed: &crate::state::AllowedDamm,
+    pool_data: &[u8],
+    amount_in: u64,
+    slip_bps: u64,
+) -> Result<u64> {
+    use crate::constants::{DAMM_POOL_LIQUIDITY_OFF, DAMM_POOL_SQRT_PRICE_OFF, WSOL_MINT};
+    use crate::errors::FairError;
+
+    let mint_a = pubkey_at(pool_data, allowed.pool_token_a_mint_off as usize)?;
+    let mint_b = pubkey_at(pool_data, allowed.pool_token_b_mint_off as usize)?;
+    let wsol_is_a = mint_a == WSOL_MINT;
+    require!(wsol_is_a || mint_b == WSOL_MINT, FairError::PoolNotBound);
+
+    let s = u128_at(pool_data, DAMM_POOL_SQRT_PRICE_OFF)?;
+    let l = u128_at(pool_data, DAMM_POOL_LIQUIDITY_OFF)?;
+    require!(s > 0 && l > 0 && amount_in > 0, FairError::PoolNotBound);
+
+    let amt = amount_in as u128;
+    let q64: u128 = 1u128 << 64;
+
+    // 单区间精确解；返回 None 表示中间量溢出，交给边际价兜底。
+    let exact: Option<u128> = if wsol_is_a {
+        // 卖 A（SOL）换 B：x = Δa·√P；out = (Δa·L/(L+x))·√P
+        amt.checked_mul(s)
+            .and_then(|v| v.checked_shr(64))
+            .and_then(|x| l.checked_add(x).map(|d| (d, x)))
+            .and_then(|(denom, _)| amt.checked_mul(l).map(|n| (n, denom)))
+            .and_then(|(num, denom)| num.checked_div(denom))
+            .and_then(|scaled| scaled.checked_mul(s))
+            .map(|v| v >> 64)
+    } else {
+        // 用 B（SOL）买 A：z = L·√P；out = (Δb·L/(z+Δb))·2^64/√P
+        l.checked_mul(s)
+            .and_then(|v| v.checked_shr(64))
+            .and_then(|z| z.checked_add(amt))
+            .and_then(|denom| amt.checked_mul(l).map(|n| (n, denom)))
+            .and_then(|(num, denom)| num.checked_div(denom))
+            .and_then(|scaled| scaled.checked_mul(q64))
+            .and_then(|v| v.checked_div(s))
+    };
+
+    let out = match exact {
+        Some(v) if v > 0 => v,
+        // 边际价兜底：P = s²/2^128（对地板是偏松的上界，由滑点折扣兜住）
+        _ => {
+            let marginal = if wsol_is_a {
+                amt.checked_mul(s)
+                    .and_then(|t| t.checked_shr(64))
+                    .and_then(|t| t.checked_mul(s))
+                    .map(|t| t >> 64)
+            } else {
+                amt.checked_mul(q64)
+                    .and_then(|u| u.checked_div(s))
+                    .and_then(|u| u.checked_mul(q64))
+                    .and_then(|u| u.checked_div(s))
+            };
+            marginal.ok_or(error!(FairError::MathOverflow))?
+        }
+    };
+
+    require!(out > 0, FairError::PoolNotBound);
+    let keep = 10_000u128.checked_sub(slip_bps as u128).ok_or(FairError::InvalidParameter)?;
+    let floor = out.checked_mul(keep).ok_or(FairError::MathOverflow)? / 10_000u128;
+    u64::try_from(floor).map_err(|_| error!(FairError::MathOverflow))
 }
 
 /// 程序自有账户之间的 lamport 划转。不能走 system_program::transfer（那是系统账户专用）。

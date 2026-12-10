@@ -136,7 +136,9 @@ pub struct AdminOnly<'info> {
 
 pub fn propose_admin(ctx: Context<AdminOnly>, new_admin: Pubkey) -> Result<()> {
     require!(new_admin != Pubkey::default(), FairError::InvalidParameter);
+    let current = ctx.accounts.config.admin;
     ctx.accounts.config.pending_admin = new_admin;
+    emit!(AdminProposed { current, pending: new_admin });
     Ok(())
 }
 
@@ -155,8 +157,12 @@ pub struct AcceptAdmin<'info> {
 
 pub fn accept_admin(ctx: Context<AcceptAdmin>) -> Result<()> {
     let config = &mut ctx.accounts.config;
-    config.admin = config.pending_admin;
+    let previous = config.admin;
+    let current = config.pending_admin;
+    config.admin = current;
     config.pending_admin = Pubkey::default();
+    // 两步交接的每一步都留痕：链下只看 `config.admin` 的变化，分不清是正常交接还是被抢跑。
+    emit!(AdminAccepted { previous, current });
     Ok(())
 }
 
@@ -165,18 +171,28 @@ pub fn set_dividend_authority(ctx: Context<AdminOnly>, new_authority: Pubkey) ->
         new_authority != Pubkey::default(),
         FairError::InvalidParameter
     );
+    let previous = ctx.accounts.config.dividend_authority;
     ctx.accounts.config.dividend_authority = new_authority;
+    emit!(DividendAuthoritySet { previous, current: new_authority });
     Ok(())
 }
 
 pub fn set_ops_owner(ctx: Context<AdminOnly>, new_owner: Pubkey) -> Result<()> {
     require!(new_owner != Pubkey::default(), FairError::InvalidParameter);
+    let previous = ctx.accounts.config.ops_owner;
     ctx.accounts.config.ops_owner = new_owner;
+    emit!(OpsOwnerSet { previous, current: new_owner });
     Ok(())
 }
 
 pub fn set_paused(ctx: Context<AdminOnly>, paused: bool) -> Result<()> {
     ctx.accounts.config.paused = paused;
+    // 暂停/恢复是最需要被外部立刻看见的一条：官网 /api/status 与 keeper 都靠它，
+    // 只改链上状态不发事件，链下要等下一次轮询才知道。
+    emit!(PausedSet {
+        paused,
+        admin: ctx.accounts.config.admin,
+    });
     Ok(())
 }
 
@@ -185,6 +201,44 @@ pub fn set_paused(ctx: Context<AdminOnly>, paused: bool) -> Result<()> {
 /// 所以留一个 admin 两步之外的即时换人权，与 `set_ops_owner` 同级。
 pub fn set_ops(ctx: Context<AdminOnly>, new_ops: Pubkey) -> Result<()> {
     require!(new_ops != Pubkey::default(), FairError::InvalidParameter);
+    let previous = ctx.accounts.config.ops;
     ctx.accounts.config.ops = new_ops;
+    emit!(OpsSet { previous, current: new_ops });
     Ok(())
+}
+
+#[event]
+pub struct AdminProposed {
+    pub current: Pubkey,
+    pub pending: Pubkey,
+}
+
+#[event]
+pub struct AdminAccepted {
+    pub previous: Pubkey,
+    pub current: Pubkey,
+}
+
+#[event]
+pub struct DividendAuthoritySet {
+    pub previous: Pubkey,
+    pub current: Pubkey,
+}
+
+#[event]
+pub struct OpsOwnerSet {
+    pub previous: Pubkey,
+    pub current: Pubkey,
+}
+
+#[event]
+pub struct PausedSet {
+    pub paused: bool,
+    pub admin: Pubkey,
+}
+
+#[event]
+pub struct OpsSet {
+    pub previous: Pubkey,
+    pub current: Pubkey,
 }
