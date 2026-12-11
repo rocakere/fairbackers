@@ -11,7 +11,7 @@
 | 构建产物 | `fair_core.so`，702,976 B |
 | 产物 sha256 | `5499315b5fd857700f9cb2d7839701a31af8d0dc1b4a90e4f21ded6252ff0d38` |
 | 可验证哈希 | `f0563ac31f74b73a0e00361e5e649e1f868b81516f21a449199a4d467d9e786`（链上 = 重建） |
-| verify 记录 | 本提交（第四轮复核加固后的重新 verify，见后续 docs 提交写入结果） |
+| verify 记录 | commit `fab62682` · slot `531760348` · tx `fQKsQ2AfBSFZX9EYQCag7VWhqhwDH24HnLFpc3KfcVDQMqhfWcu9mpnV9QKsV3DiQ2QaNPB8kLimkMiY1BR18DD` |
 | 工具链 | Solana/Agave **v4.4.1**（SBPF v3）+ Anchor **0.31.0** |
 | 构建命令 | `solana-verify build --library-name fair_core --arch v3` |
 
