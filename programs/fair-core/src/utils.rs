@@ -209,31 +209,50 @@ pub fn verify_damm_pool(
     Ok(())
 }
 
-/// 迁移用的 cp-amm `Config` 必须是「受控配置」：`pool_creator_authority` 不能是默认地址。
+/// 迁移用的 cp-amm `Config` 必须**同时**是白名单登记的那一张、归 DAMM 程序所有、
+/// 长度与判别子正确、且 `pool_creator_authority` 等于本池 DBC 程序的 `pool_authority`。
 ///
-/// 这是 `bind_pool` 来源证明的最后一环。cp-amm 的 `initializePool` 里 payer 可以是任何人、
-/// creator 只是字段，唯一挡得住抢先建池的是 config 上的这个权限字段：非默认地址时，
-/// 只有它能用该 config 建池。DBC 迁移建池正好由它签名，因此
-/// 「池地址 = 该 config 派生 ∩ 该 config 非公开」就足以排除第三方在真 PDA 上预建伪池。
+/// 四个等值/形状断言缺一不可：
+/// 1. `config.key == AllowedDamm.migration_config`：只查 owner 时，cp-amm 名下任何一张
+///    受控 config 都能冒充（主网可能有多个 config，权限人不同）；
+/// 2. `owner == damm_program`：防同地址伪造；
+/// 3. 判别子 + 长度：防 cp-amm 名下非 Config 账户（如 Pool、Position）被当成配置；
+/// 4. `pool_creator_authority == PDA(["pool_authority"], DBC)`：这一条才真正证明
+///    「该 config 只允许 DBC 程序建池」。只验「非默认地址」证明的是「有人控着」，
+///    控的人可以不是 DBC——第三方能用自己的受控 config 抢建池。
 ///
-/// 若主网换成公开 config（该字段为默认地址），本函数直接拒绝绑池——宁可停摆，
-/// 也不能把永久绑定交给一个谁都能建池的配置。
+/// 若主网 config 的该字段仍指向别的程序（例如换了 DBC 版本），绑池会明确失败为
+/// `DammConfigAuthorityMismatch`，而不是靠「非默认」蒙过去。
 pub fn verify_damm_config_guarded(
     damm_program: &Pubkey,
+    expected_config: &Pubkey,
+    config_key: &Pubkey,
     config_owner: &Pubkey,
     config_data: &[u8],
+    dbc_program: &Pubkey,
 ) -> Result<()> {
     use crate::errors::FairError;
+    require_keys_eq!(*config_key, *expected_config, FairError::DammConfigMismatch);
     require_keys_eq!(*config_owner, *damm_program, FairError::DammNotAllowed);
     require!(
         config_data.len() >= crate::constants::DAMM_CONFIG_MIN_LEN,
         FairError::CurveShapeMismatch
     );
+    require!(
+        config_data[..8] == crate::constants::DAMM_CONFIG_DISC,
+        FairError::CurveShapeMismatch
+    );
     let off = crate::constants::DAMM_CONFIG_CREATOR_AUTH_OFF;
     let auth = pubkey_at(config_data, off)?;
-    require!(
-        auth != Pubkey::default(),
-        FairError::DammConfigIsPublic
+    require!(auth != Pubkey::default(), FairError::DammConfigIsPublic);
+    let (dbc_pool_authority, _) = Pubkey::find_program_address(
+        &[crate::constants::DBC_POOL_AUTHORITY_SEED],
+        dbc_program,
+    );
+    require_keys_eq!(
+        auth,
+        dbc_pool_authority,
+        FairError::DammConfigAuthorityMismatch
     );
     Ok(())
 }
@@ -247,19 +266,6 @@ pub fn verify_damm_config_guarded(
 /// 池账户里的 `sqrt_price` / `liquidity` 只能通过真实成交或加撤流动性改变，
 /// 后者需要 position NFT，前者要真金白银把价格推走，低成本操纵这条路被堵住。
 ///
-/// 单区间（迁移池是全区间单一 position）恒定乘积的换出量：
-///   卖 A 换 B：`out = Δa·L·P / (L + Δa·√P)`
-///   买 A 用 B：`out = Δb·L / (√P·(L·√P + Δb))`
-/// 其中 `P = s² / 2^128`，`s` 是 Q64.64 的 sqrt_price。实现走 256 位中间量
-/// （`umul128` / `udiv256`），不再是「先除后乘」的 u128 近似；任何一步溢出都
-/// 以 `MathOverflow` 显式失败，没有静默的边际价兜底。
-///
-/// 边界要说清：本函数只覆盖**单区间、固定费率**的报价，不建模 cp-amm 的
-/// tick 遍历、跨 position 与动态费。因此它只能当**滑点地板**用，不能当报价器，
-/// 也不能替代 SDK。地板方向是 fail-closed：漏掉手续费会抬高估算量，
-/// 最坏情况是剧烈波动时正常单被拒，不会按低于真实价的价格放行。
-/// 实测（本地迁移池，5 SOL）：修正前 u128 近似比 SDK 高约 2.5%；改成 256 位后
-/// 剩余偏差只剩取整误差，验收脚本按「不高于 SDK、偏差 < 0.5%」判定。
 /// 128×128 → 256 位无符号乘法，返回 `(hi, lo)`。只用 `u128` 基础运算，不引入新依赖。
 fn umul128(a: u128, b: u128) -> (u128, u128) {
     const M: u128 = u64::MAX as u128;
@@ -302,6 +308,20 @@ fn mul_div(a: u128, b: u128, c: u128) -> Option<u128> {
     udiv256(hi, lo, c)
 }
 
+/// 单区间（迁移池是全区间单一 position）恒定乘积换出量的闭式解：
+///   买 A 用 B：`out = Δb·L / (L·√P + Δb) · 2^64/√P`，实现上先算 `z = L·√P/2^64`，
+///   再 `out = (Δb·L/(z+Δb))·2^64/√P`，全程 256 位中间量。
+///
+/// 为什么不按官方 `getNextSqrtPriceFromInput` 的「先推价、再算差」两步写：
+/// cp-amm 的纯函数把流动性按**两个 mint 的小数位比例**缩放过（本池 FAIR 6 位、WSOL 9 位，
+/// 官方内部 L 比池账户里的原始 L 小 10^3）。直接把池里的原始 L 喂给两步法，价格推进会被
+/// 缩小 1000 倍：1 SOL 的 Δs 只有 1 个最小单位、5 SOL 的 Δs 直接取整成 0，算出来的
+/// 换出量是 0 —— 合约会以 `PoolNotBound` 拒掉所有正常单。2026-12-11 试过这条路，
+/// 在这里记一笔，避免以后有人再「对齐」回两步法。
+/// 闭式解与官方单区间公式是同一代数式，差别只在取整点；实测与官方 SDK 含费报价的
+/// 差距 = 基础费 0.5% + 动态费（本地迁移池实测合计约 2.4%），由 `MAX_SLIPPAGE_BPS = 300`
+/// 兜住。因此本函数是**地板**而不是报价器：乘 `1 - slip_bps` 之后才作为 `min_out`，
+/// 费率漏算只会抬高估算、让正常单被拒（fail-closed），不会低价放行。
 pub fn damm_pool_min_out(
     allowed: &crate::state::AllowedDamm,
     pool_data: &[u8],
@@ -323,8 +343,8 @@ pub fn damm_pool_min_out(
     let amt = amount_in as u128;
     let q64: u128 = 1u128 << 64;
 
-    // 单区间精确解，中间量走 256 位（`mul_div`）。任何一步溢出都必须显式失败：
-    // 静默退回边际价会让地板「看起来算出来了」，实际已经脱离真实成交曲线。
+    // 中间量全程 256 位（`mul_div`）。任何一步溢出都必须显式失败：
+    // 静默退回边际价会让地板「看起来算出来了」，实际已脱离真实成交曲线。
     let out: u128 = if wsol_is_a {
         // 卖 A（SOL）换 B：x = Δa·√P/2^64；out = (Δa·L/(L+x))·√P/2^64
         let x = mul_div(amt, s, q64).ok_or(error!(FairError::MathOverflow))?;
@@ -341,7 +361,7 @@ pub fn damm_pool_min_out(
 
     require!(out > 0, FairError::PoolNotBound);
     let keep = 10_000u128.checked_sub(slip_bps as u128).ok_or(FairError::InvalidParameter)?;
-    let floor = out.checked_mul(keep).ok_or(FairError::MathOverflow)? / 10_000u128;
+    let floor = out.checked_mul(keep).ok_or(error!(FairError::MathOverflow))? / 10_000u128;
     u64::try_from(floor).map_err(|_| error!(FairError::MathOverflow))
 }
 
@@ -369,4 +389,70 @@ pub fn move_lamports<'info>(
         **dst = next;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 这些负例在链上造不出来：`allowed_damm` 的 PDA 由 (program, config) 决定，
+    // 本地只克隆到 cp-amm 的一张 Config，换 dbcProgram 的用例会先撞
+    // System「account already in use」，走不到 authority 比较。这里直接喂构造的
+    // 328 字节 Config 缓冲，把四个等值/形状断言逐个钉死。
+    const DAMM: Pubkey = Pubkey::new_from_array([7u8; 32]);
+    const DBC: Pubkey = Pubkey::new_from_array([9u8; 32]);
+    const CFG: Pubkey = Pubkey::new_from_array([3u8; 32]);
+
+    fn cfg_buf(authority: Pubkey, disc: [u8; 8], len: usize) -> Vec<u8> {
+        let mut v = vec![0u8; len];
+        v[..8].copy_from_slice(&disc);
+        v[crate::constants::DAMM_CONFIG_CREATOR_AUTH_OFF
+            ..crate::constants::DAMM_CONFIG_CREATOR_AUTH_OFF + 32]
+            .copy_from_slice(authority.as_ref());
+        v
+    }
+
+    fn dbc_authority() -> Pubkey {
+        Pubkey::find_program_address(&[crate::constants::DBC_POOL_AUTHORITY_SEED], &DBC).0
+    }
+
+    fn err_name<T: std::fmt::Debug>(r: Result<T>) -> String {
+        format!("{:?}", r.err().expect("必须失败"))
+    }
+
+    #[test]
+    fn damm_config_authority_must_be_dbc() {
+        // 受控但不是 DBC：authority 是一个随机地址（非默认），必须失败在 6048
+        let buf = cfg_buf(Pubkey::new_from_array([5u8; 32]), crate::constants::DAMM_CONFIG_DISC, 328);
+        let e = err_name(verify_damm_config_guarded(&DAMM, &CFG, &CFG, &DAMM, &buf, &DBC));
+        assert!(e.contains("DammConfigAuthorityMismatch"), "{e}");
+    }
+
+    #[test]
+    fn damm_config_must_be_the_registered_one() {
+        let buf = cfg_buf(dbc_authority(), crate::constants::DAMM_CONFIG_DISC, 328);
+        let other = Pubkey::new_from_array([4u8; 32]);
+        let e = err_name(verify_damm_config_guarded(&DAMM, &other, &CFG, &DAMM, &buf, &DBC));
+        assert!(e.contains("DammConfigMismatch"), "{e}");
+    }
+
+    #[test]
+    fn damm_config_disc_must_match() {
+        let buf = cfg_buf(dbc_authority(), [0u8; 8], 328);
+        let e = err_name(verify_damm_config_guarded(&DAMM, &CFG, &CFG, &DAMM, &buf, &DBC));
+        assert!(e.contains("CurveShapeMismatch"), "{e}");
+    }
+
+    #[test]
+    fn damm_config_public_authority_is_rejected() {
+        let buf = cfg_buf(Pubkey::default(), crate::constants::DAMM_CONFIG_DISC, 328);
+        let e = err_name(verify_damm_config_guarded(&DAMM, &CFG, &CFG, &DAMM, &buf, &DBC));
+        assert!(e.contains("DammConfigIsPublic"), "{e}");
+    }
+
+    #[test]
+    fn damm_config_happy_path_passes() {
+        let buf = cfg_buf(dbc_authority(), crate::constants::DAMM_CONFIG_DISC, 328);
+        assert!(verify_damm_config_guarded(&DAMM, &CFG, &CFG, &DAMM, &buf, &DBC).is_ok());
+    }
 }

@@ -102,4 +102,8 @@ pub enum FairError {
     DammFeeMismatch,
     #[msg("damm config is public: anyone could pre-create the migration pool")]
     DammConfigIsPublic,
+    #[msg("damm config is not the one recorded by allow_damm")]
+    DammConfigMismatch,
+    #[msg("damm config pool_creator_authority is not this DBC program's pool_authority")]
+    DammConfigAuthorityMismatch,
 }

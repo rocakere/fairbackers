@@ -3,6 +3,7 @@ use anchor_lang::prelude::*;
 use crate::constants::*;
 use crate::errors::FairError;
 use crate::state::{AllowedCurve, AllowedDamm, Config};
+use crate::utils::verify_damm_config_guarded;
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
 pub struct AllowCurveArgs {
@@ -191,6 +192,10 @@ pub struct AllowDamm<'info> {
     /// CHECK: 该 DAMM 程序下的迁移配置（cp-amm 的 pool config），派生迁移目标池用
     pub damm_migration_config: UncheckedAccount<'info>,
 
+    /// CHECK: DBC 程序，只用来现场推导 `pool_authority` 与配置里的
+    /// `pool_creator_authority` 比对（证明这张配置只让 DBC 建池）
+    pub dbc_program: UncheckedAccount<'info>,
+
     #[account(
         init,
         payer = admin,
@@ -207,12 +212,21 @@ pub struct AllowDamm<'info> {
 
 pub fn allow_damm(ctx: Context<AllowDamm>, args: AllowDammArgs) -> Result<()> {
     require!(ctx.accounts.damm_program.executable, FairError::InvalidParameter);
-    // 迁移配置必须属于这个 DAMM 程序：否则拿它派生出来的池地址毫无意义，
-    // 而 `bind_pool` 后面正是用它锚定「只能绑 DBC 迁移出来的那一个池」。
-    require!(
-        *ctx.accounts.damm_migration_config.owner == ctx.accounts.damm_program.key(),
-        FairError::InvalidParameter
-    );
+    require!(ctx.accounts.dbc_program.executable, FairError::InvalidParameter);
+    // 迁移配置必须是这个 DAMM 程序下的**真 Config**，且它的 `pool_creator_authority`
+    // 就是这张 `dbc_program` 的 `pool_authority`：登记这一刻就把「只允许 DBC 建池」
+    // 钉进白名单，而不是等到绑池时才发现配错了对象。
+    {
+        let cfg_data = ctx.accounts.damm_migration_config.try_borrow_data()?;
+        verify_damm_config_guarded(
+            &ctx.accounts.damm_program.key(),
+            &ctx.accounts.damm_migration_config.key(),
+            ctx.accounts.damm_migration_config.key,
+            &ctx.accounts.damm_migration_config.owner,
+            &cfg_data,
+            ctx.accounts.dbc_program.key,
+        )?;
+    }
     // 偏移必填：留 0 就等于「这一项不校验」。与 `allow_curve` 同一口径 ——
     // 一旦允许留空，所谓严格验证就退化成管理员的填写习惯。
     require!(

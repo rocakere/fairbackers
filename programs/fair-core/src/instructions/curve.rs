@@ -336,11 +336,11 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
             FairError::CurveShapeMismatch
         );
 
-        // ---- 加固四：迁移用的 cp-amm 配置必须是「受控配置」 ----
-        // remaining[2] = cp-amm Config（池配置）。该配置的 pool_creator_authority
-        // 只要不是默认地址，第三方就无法用它建池——这才是「目标池只能由 DBC 迁移产生」
-        // 的链上证明。若换成公开配置，这里直接失败：宁可停摆，也不把永久绑定交给
-        // 一个谁都能建池的配置。
+        // ---- 加固四：迁移用的 cp-amm 配置必须是「白名单登记 ∩ 受控 ∩ 归 DBC」 ----
+        // remaining[2] = cp-amm Config（池配置）。只要求「受控」（authority 非默认）
+        // 挡不住第三方用自己的受控 config 抢建池；必须同时是 allow_damm 登记的那一张
+        // （config.key 等值），且它的 pool_creator_authority 就是本池 DBC 程序的
+        // pool_authority（现场 PDA 推导比对），才算「这池只能由 DBC 迁移产生」。
         let damm_config = ctx
             .remaining_accounts
             .get(2)
@@ -349,8 +349,11 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
         let cfg_data = damm_config.try_borrow_data()?;
         verify_damm_config_guarded(
             &ctx.accounts.damm_program.key(),
+            &a.migration_config,
+            damm_config.key,
             &cfg_owner,
             &cfg_data,
+            &dbc_program,
         )?;
     }
 

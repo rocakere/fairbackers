@@ -143,6 +143,10 @@ pub const DAMM_POOL_DISC: [u8; 8] = [241, 154, 109, 4, 17, 177, 109, 188];
 pub const DAMM_CONFIG_CREATOR_AUTH_OFF: usize = 40;
 /// cp-amm `Config` 当前版本账户长度（实测 devnet 上 328 字节）。
 pub const DAMM_CONFIG_MIN_LEN: usize = 328;
+/// cp-amm `Config` 的 Anchor 判别子（2026-12-11 在 devnet 上 A8gMrE…tck 实测）。
+/// 只校验 owner + 长度是不够的：cp-amm 下任何 328 字节以上的账户都能冒充配置，
+/// 只要第 40 字节起不是默认地址。判别子把「这是不是一张 Config」也钉死。
+pub const DAMM_CONFIG_DISC: [u8; 8] = [155, 12, 170, 224, 30, 250, 204, 130];
 
 // ---------- 曲线账户形状的默认偏移 ----------
 // 仅作为 `allow_curve` 落库时的缺省值：运行期一律读 AllowedCurve，这里改了也不影响已建的表。

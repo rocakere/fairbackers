@@ -746,6 +746,30 @@ pub fn add_liquidity_vault(
         );
     }
 
+    // 配对侧（本币 FAIR）：与 wSOL 侧同一口径，只认「本次买入的 FAIR」。
+    // 早先只校验 wSOL 侧，FAIR 侧没人管：买进来的 FAIR 只要没被配对进池，就以
+    // 「config 名下 ATA 余额」的形式留到下一档（本地回归实测残留 496.357702646 FAIR，
+    // 池里 wSOL 侧却已用满），白皮书那句「链上不存在买了还没加的中间态」在 FAIR 侧是假的。
+    // 现在两侧都要 90%：FAIR 没用完 → 拒绝；wSOL 没用完 → 第 4 步把余量退回金库。
+    {
+        ctx.accounts.pair_ata.reload()?;
+        let fair_after = ctx.accounts.pair_ata.amount;
+        let fair_before = before.checked_add(bought).ok_or(FairError::MathOverflow)?;
+        let used_fair = fair_before
+            .checked_sub(fair_after)
+            .ok_or(FairError::MathOverflow)?;
+        require!(used_fair <= bought, FairError::InvalidParameter);
+        require!(
+            used_fair
+                .checked_mul(BPS_DENOM)
+                .ok_or(FairError::MathOverflow)?
+                >= bought
+                    .checked_mul(MIN_PAIR_USED_BPS)
+                    .ok_or(FairError::MathOverflow)?,
+            FairError::BelowThreshold
+        );
+    }
+
     // 永久锁：每次加池都把新增部分锁进去，保证 liq_vault 加进来的流动性
     // 永远不回到任何人手里（position 与 NFT 都在 bind_pool 时落库，这里不再回写）。
     {
