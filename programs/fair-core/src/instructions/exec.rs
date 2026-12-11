@@ -194,9 +194,11 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
     );
     // 传进来的是哪条白名单记录，池就必须由那条记录的 config 派生；顺带对一次 0.5% 费率。
     {
+        let pool_owner = *ctx.accounts.pool.owner;
         let data = ctx.accounts.pool.try_borrow_data()?;
         verify_damm_pool(
             a,
+            &pool_owner,
             &ctx.accounts.token_config.mint,
             &ctx.accounts.pool.key(),
             &data,
@@ -445,6 +447,11 @@ pub struct AddLiquidityVault<'info> {
     pub position_nft_mint: UncheckedAccount<'info>,
     #[account(mut)]
     pub payer: Signer<'info>,
+    /// 加池执行人：必须是 `config.ops`。
+    /// 加池的「时点」本身就是攻击面（前置 swap 会改变地板所依赖的池状态），
+    /// 所以触发权不能留给任意 payer；滑点参数也由这个受控执行人给。
+    #[account(constraint = operator.key() == config.ops @ FairError::Unauthorized)]
+    pub operator: Signer<'info>,
 
     pub token_a_program: Interface<'info, TokenInterface>,
     pub token_b_program: Interface<'info, TokenInterface>,
@@ -494,9 +501,11 @@ pub fn add_liquidity_vault(
     // 传进来的是哪条白名单记录，池就必须是那条记录的 config 派生出来的 ——
     // 多记录之后只比 active + program 等于「登记过某个 config 就放行」，传错记录也能过。
     {
+        let pool_owner = *ctx.accounts.pool.owner;
         let data = ctx.accounts.pool.try_borrow_data()?;
         verify_damm_pool(
             a,
+            &pool_owner,
             &ctx.accounts.token_config.mint,
             &ctx.accounts.token_config.pool,
             &data,
@@ -900,9 +909,11 @@ pub fn claim_pool_fee(ctx: Context<ClaimPoolFee>) -> Result<()> {
     // 传进来的是哪条白名单记录，池就必须是那条记录的 config 派生出来的 ——
     // 与 bind / 回购 / 加池共用同一条规则，传错 config 必然在这里挂掉。
     {
+        let pool_owner = *ctx.accounts.pool.owner;
         let data = ctx.accounts.pool.try_borrow_data()?;
         verify_damm_pool(
             a,
+            &pool_owner,
             &ctx.accounts.token_config.mint,
             &ctx.accounts.token_config.pool,
             &data,

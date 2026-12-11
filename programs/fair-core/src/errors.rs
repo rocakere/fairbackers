@@ -100,4 +100,6 @@ pub enum FairError {
     NotPoolCreator,
     #[msg("damm pool fee does not match the protocol post fee")]
     DammFeeMismatch,
+    #[msg("damm config is public: anyone could pre-create the migration pool")]
+    DammConfigIsPublic,
 }

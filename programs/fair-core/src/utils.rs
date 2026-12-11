@@ -141,10 +141,33 @@ pub fn split_bps(total: u64, parts: &[u16]) -> [u64; 4] {
 /// 这里用传入记录自己的 config 现场派生，位数不够就报错，与 `bind_pool` 同一套规则。
 pub fn verify_damm_pool(
     allowed: &crate::state::AllowedDamm,
+    pool_owner: &Pubkey,
     mint: &Pubkey,
     pool: &Pubkey,
     pool_data: &[u8],
 ) -> Result<()> {
+    // 账户身份先在字节层钉死：owner 必须是这条记录登记的外部程序，
+    // 判别子必须是 account:Pool，长度必须覆盖当前布局，版本必须是本程序支持的那一版。
+    // 四项任一不符即拒——外部程序换布局后宁可停摆，也不能按错位偏移继续读费率和报价。
+    require_keys_eq!(
+        *pool_owner,
+        allowed.program,
+        crate::errors::FairError::DammNotAllowed
+    );
+    require!(
+        pool_data.len() >= crate::constants::DAMM_POOL_MIN_LEN,
+        crate::errors::FairError::CurveShapeMismatch
+    );
+    require!(
+        pool_data[..8] == crate::constants::DAMM_POOL_DISC,
+        crate::errors::FairError::CurveShapeMismatch
+    );
+    require_eq!(
+        pool_data[crate::constants::DAMM_POOL_LAYOUT_VERSION_OFF],
+        crate::constants::DAMM_POOL_LAYOUT_VERSION,
+        crate::errors::FairError::CurveShapeMismatch
+    );
+
     // 两个 mint 的先后不在本程序里假设：链上池可能是 (本币, WSOL)，也可能反过来。
     // 地址由 (config, 本币, WSOL) 唯一确定，顺序不给出任何可乘之机。
     let derive = |first: &Pubkey, second: &Pubkey| {
@@ -186,6 +209,35 @@ pub fn verify_damm_pool(
     Ok(())
 }
 
+/// 迁移用的 cp-amm `Config` 必须是「受控配置」：`pool_creator_authority` 不能是默认地址。
+///
+/// 这是 `bind_pool` 来源证明的最后一环。cp-amm 的 `initializePool` 里 payer 可以是任何人、
+/// creator 只是字段，唯一挡得住抢先建池的是 config 上的这个权限字段：非默认地址时，
+/// 只有它能用该 config 建池。DBC 迁移建池正好由它签名，因此
+/// 「池地址 = 该 config 派生 ∩ 该 config 非公开」就足以排除第三方在真 PDA 上预建伪池。
+///
+/// 若主网换成公开 config（该字段为默认地址），本函数直接拒绝绑池——宁可停摆，
+/// 也不能把永久绑定交给一个谁都能建池的配置。
+pub fn verify_damm_config_guarded(
+    damm_program: &Pubkey,
+    config_owner: &Pubkey,
+    config_data: &[u8],
+) -> Result<()> {
+    use crate::errors::FairError;
+    require_keys_eq!(*config_owner, *damm_program, FairError::DammNotAllowed);
+    require!(
+        config_data.len() >= crate::constants::DAMM_CONFIG_MIN_LEN,
+        FairError::CurveShapeMismatch
+    );
+    let off = crate::constants::DAMM_CONFIG_CREATOR_AUTH_OFF;
+    let auth = pubkey_at(config_data, off)?;
+    require!(
+        auth != Pubkey::default(),
+        FairError::DammConfigIsPublic
+    );
+    Ok(())
+}
+
 /// cp-amm 报价地板：按**池账户内部状态**（sqrt_price + liquidity）算这笔换出量的
 /// 保守下限，再打滑点折扣。
 ///
@@ -198,15 +250,58 @@ pub fn verify_damm_pool(
 /// 单区间（迁移池是全区间单一 position）恒定乘积的换出量：
 ///   卖 A 换 B：`out = Δa·L·P / (L + Δa·√P)`
 ///   买 A 用 B：`out = Δb·L / (√P·(L·√P + Δb))`
-/// 其中 `P = s² / 2^128`，`s` 是 Q64.64 的 sqrt_price。两式都拆成
-/// 「先除后乘」的形式，中间量都在 u128 内；极端流动性下溢出的分支退回
-/// 边际价估算（对地板而言是偏松的上界，误差被滑点折扣兜住，不会让正常单失败）。
+/// 其中 `P = s² / 2^128`，`s` 是 Q64.64 的 sqrt_price。实现走 256 位中间量
+/// （`umul128` / `udiv256`），不再是「先除后乘」的 u128 近似；任何一步溢出都
+/// 以 `MathOverflow` 显式失败，没有静默的边际价兜底。
 ///
-/// 这里**故意不建模手续费**（cp-amm v2 的费是基础费加随波动变化的动态费，合约侧
-/// 算不动）。漏费只会让估算的换出量偏高 → 地板偏高，方向是 fail-closed：最坏情况
-/// 是文件资产单在剧烈波动时被拦下，绝不会按低于真实价的价格放行。
-/// 实测（本地迁移池，5 SOL）：估算量比 SDK 报价高约 2.5%，落地下板约等于真实成交
-/// 量的 92%，正好卡在「严格低于真实量」与「高于官方 10% 滑点口径」之间。
+/// 边界要说清：本函数只覆盖**单区间、固定费率**的报价，不建模 cp-amm 的
+/// tick 遍历、跨 position 与动态费。因此它只能当**滑点地板**用，不能当报价器，
+/// 也不能替代 SDK。地板方向是 fail-closed：漏掉手续费会抬高估算量，
+/// 最坏情况是剧烈波动时正常单被拒，不会按低于真实价的价格放行。
+/// 实测（本地迁移池，5 SOL）：修正前 u128 近似比 SDK 高约 2.5%；改成 256 位后
+/// 剩余偏差只剩取整误差，验收脚本按「不高于 SDK、偏差 < 0.5%」判定。
+/// 128×128 → 256 位无符号乘法，返回 `(hi, lo)`。只用 `u128` 基础运算，不引入新依赖。
+fn umul128(a: u128, b: u128) -> (u128, u128) {
+    const M: u128 = u64::MAX as u128;
+    let a0 = a & M;
+    let a1 = a >> 64;
+    let b0 = b & M;
+    let b1 = b >> 64;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 64) + (p01 & M) + (p10 & M);
+    let lo = (p00 & M) | (mid << 64);
+    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+/// 256 / 128 向下取整。商超出 `u128` 或除数为零时返回 `None`（调用方转成显式错误）。
+fn udiv256(hi: u128, lo: u128, d: u128) -> Option<u128> {
+    if d == 0 || hi >= d {
+        return None;
+    }
+    let mut rem = hi;
+    let mut q: u128 = 0;
+    for i in (0..128).rev() {
+        let carry = rem >> 127;
+        rem = (rem << 1) | ((lo >> i) & 1);
+        q <<= 1;
+        if carry == 1 || rem >= d {
+            rem = rem.wrapping_sub(d);
+            q |= 1;
+        }
+    }
+    Some(q)
+}
+
+/// `a * b / c`，中间量走 256 位。溢出、除零、商超界一律返回 `None`。
+fn mul_div(a: u128, b: u128, c: u128) -> Option<u128> {
+    let (hi, lo) = umul128(a, b);
+    udiv256(hi, lo, c)
+}
+
 pub fn damm_pool_min_out(
     allowed: &crate::state::AllowedDamm,
     pool_data: &[u8],
@@ -228,44 +323,20 @@ pub fn damm_pool_min_out(
     let amt = amount_in as u128;
     let q64: u128 = 1u128 << 64;
 
-    // 单区间精确解；返回 None 表示中间量溢出，交给边际价兜底。
-    let exact: Option<u128> = if wsol_is_a {
-        // 卖 A（SOL）换 B：x = Δa·√P；out = (Δa·L/(L+x))·√P
-        amt.checked_mul(s)
-            .and_then(|v| v.checked_shr(64))
-            .and_then(|x| l.checked_add(x).map(|d| (d, x)))
-            .and_then(|(denom, _)| amt.checked_mul(l).map(|n| (n, denom)))
-            .and_then(|(num, denom)| num.checked_div(denom))
-            .and_then(|scaled| scaled.checked_mul(s))
-            .map(|v| v >> 64)
+    // 单区间精确解，中间量走 256 位（`mul_div`）。任何一步溢出都必须显式失败：
+    // 静默退回边际价会让地板「看起来算出来了」，实际已经脱离真实成交曲线。
+    let out: u128 = if wsol_is_a {
+        // 卖 A（SOL）换 B：x = Δa·√P/2^64；out = (Δa·L/(L+x))·√P/2^64
+        let x = mul_div(amt, s, q64).ok_or(error!(FairError::MathOverflow))?;
+        let denom = l.checked_add(x).ok_or(error!(FairError::MathOverflow))?;
+        let scaled = mul_div(amt, l, denom).ok_or(error!(FairError::MathOverflow))?;
+        mul_div(scaled, s, q64).ok_or(error!(FairError::MathOverflow))?
     } else {
-        // 用 B（SOL）买 A：z = L·√P；out = (Δb·L/(z+Δb))·2^64/√P
-        l.checked_mul(s)
-            .and_then(|v| v.checked_shr(64))
-            .and_then(|z| z.checked_add(amt))
-            .and_then(|denom| amt.checked_mul(l).map(|n| (n, denom)))
-            .and_then(|(num, denom)| num.checked_div(denom))
-            .and_then(|scaled| scaled.checked_mul(q64))
-            .and_then(|v| v.checked_div(s))
-    };
-
-    let out = match exact {
-        Some(v) if v > 0 => v,
-        // 边际价兜底：P = s²/2^128（对地板是偏松的上界，由滑点折扣兜住）
-        _ => {
-            let marginal = if wsol_is_a {
-                amt.checked_mul(s)
-                    .and_then(|t| t.checked_shr(64))
-                    .and_then(|t| t.checked_mul(s))
-                    .map(|t| t >> 64)
-            } else {
-                amt.checked_mul(q64)
-                    .and_then(|u| u.checked_div(s))
-                    .and_then(|u| u.checked_mul(q64))
-                    .and_then(|u| u.checked_div(s))
-            };
-            marginal.ok_or(error!(FairError::MathOverflow))?
-        }
+        // 用 B（SOL）买 A：z = L·√P/2^64；out = (Δb·L/(z+Δb))·2^64/√P
+        let z = mul_div(l, s, q64).ok_or(error!(FairError::MathOverflow))?;
+        let denom = z.checked_add(amt).ok_or(error!(FairError::MathOverflow))?;
+        let scaled = mul_div(amt, l, denom).ok_or(error!(FairError::MathOverflow))?;
+        mul_div(scaled, q64, s).ok_or(error!(FairError::MathOverflow))?
     };
 
     require!(out > 0, FairError::PoolNotBound);

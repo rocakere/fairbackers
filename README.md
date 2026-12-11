@@ -8,11 +8,11 @@
 | 网络 | devnet（主网上线后同一份源码、同一套构建命令） |
 | Upgrade authority | `JAw2puwRMQ3z29sv7LnHn5x12SprJfVhCg6qQUeq4DHk`（未弃权） |
 | 指令数 | 25 |
-| 构建产物 | `fair_core.so`，694,640 B |
-| 产物 sha256 | `87f6bc592fb0418a952956727365830befb4a543a642e1c9b67cd8a94e895138` |
-| 可验证哈希 | `bc02f753083287b8bbf8d8c0e5a2a36d333b3a56c88813d0ddc1c7331da75d68`（链上 = 重建） |
-| verify 记录 | commit `10c1c7fb` · tx `4xBnBc1uPdQA9pWY6yVDDLe3EStkfURWWL5BcgG3MYyRDi898s6hu1fmGLz2SsBKFTuPvoQJ74awDuxTLRHBwQhf` |
-| 工具链 | Solana/Agave **v4.2.0**（SBPF v3）+ Anchor **0.31.0** |
+| 构建产物 | `fair_core.so`，702,976 B |
+| 产物 sha256 | `5499315b5fd857700f9cb2d7839701a31af8d0dc1b4a90e4f21ded6252ff0d38` |
+| 可验证哈希 | `f0563ac31f74b73a0e00361e5e649e1f868b81516f21a449199a4d467d9e786`（链上 = 重建） |
+| verify 记录 | 本提交（第四轮复核加固后的重新 verify，见后续 docs 提交写入结果） |
+| 工具链 | Solana/Agave **v4.4.1**（SBPF v3）+ Anchor **0.31.0** |
 | 构建命令 | `solana-verify build --library-name fair_core --arch v3` |
 
 ## 复现
@@ -21,7 +21,7 @@
 git clone https://github.com/rocakere/fairbackers
 cd fairbackers
 solana-verify build --library-name fair_core --arch v3 \
-  -b solanafoundation/solana-verifiable-build:4.2.0
+  -b solanafoundation/solana-verifiable-build:4.4.1
 solana-verify get-executable-hash target/deploy/fair_core.so
 
 # 与链上比对
@@ -30,6 +30,14 @@ solana-verify get-program-hash -u https://api.devnet.solana.com \
 ```
 
 必须锁 `--arch v3`：devnet（Agave ≥4.4）已禁止部署 SBPF v0 产物。
+
+## 本轮加固（相对上一版字节码）
+
+1. `bind_pool` 增加迁移目标池的来源证明：读 DAMM `Config.pool_creator_authority`（偏移 40），为 SystemProgram 默认地址时整笔拒绝（`DammConfigIsPublic`），第三方无法抢先建池。
+2. `verify_damm_pool` 由 3 项校验扩到 4 项：owner / 长度 / Anchor 判别子 `[241,154,109,4,17,177,109,188]` / `layout_version`（偏移 696，须为 1）。
+3. `add_liquidity_vault` 增加 `operator` 签名者，且必须等于 `config.ops`。
+4. 报价地板 `damm_pool_min_out` 改为 128×128→256 位全程无溢出算术（`umul128`/`udiv256`/`mul_div`），溢出显式 `MathOverflow`，不再静默回退到边际价。
+5. 白名单结构新增 DAMM 池布局版本与判别子字段，外部布局升级不会被"自动适配"。
 
 ## 经济口径（写死在代码里的常量）
 

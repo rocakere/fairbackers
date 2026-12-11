@@ -130,6 +130,19 @@ pub const DAMM_DISC_CLAIM_FEE: [u8; 8] = [180, 38, 154, 17, 133, 33, 162, 211];
 pub const DAMM_POOL_LIQUIDITY_OFF: usize = 360;
 pub const DAMM_POOL_SQRT_PRICE_OFF: usize = 456;
 pub const DAMM_POOL_MIN_LEN: usize = 1112;
+/// 支持的 cp-amm 池布局版本（偏移 696，u8）。外部升级抬高版本时必须先升级本程序，
+/// 不能「自动适配」——固定偏移读取在布局变化后只会读到错位字段。
+pub const DAMM_POOL_LAYOUT_VERSION_OFF: usize = 696;
+pub const DAMM_POOL_LAYOUT_VERSION: u8 = 1;
+/// account:Pool 的 Anchor 判别子。写死用于拒绝「同长度、同 owner 的别的账户」。
+pub const DAMM_POOL_DISC: [u8; 8] = [241, 154, 109, 4, 17, 177, 109, 188];
+
+/// cp-amm `Config`（池配置）账户里 `pool_creator_authority` 的偏移（含 8 字节判别子）。
+/// 该字段非 SystemProgram 默认地址时，只有它能用这张 config 建新池；
+/// `bind_pool` 用它把「迁移目标池只能由 DBC 创建」变成链上可验证条件。
+pub const DAMM_CONFIG_CREATOR_AUTH_OFF: usize = 40;
+/// cp-amm `Config` 当前版本账户长度（实测 devnet 上 328 字节）。
+pub const DAMM_CONFIG_MIN_LEN: usize = 328;
 
 // ---------- 曲线账户形状的默认偏移 ----------
 // 仅作为 `allow_curve` 落库时的缺省值：运行期一律读 AllowedCurve，这里改了也不影响已建的表。

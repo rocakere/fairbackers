@@ -4,7 +4,7 @@ use anchor_spl::token_interface::{Mint, TokenInterface};
 use crate::constants::*;
 use crate::errors::FairError;
 use crate::state::{AllowedCurve, AllowedDamm, Config, TokenConfig};
-use crate::utils::{pubkey_at, u128_at, u64_at, verify_damm_pool};
+use crate::utils::{pubkey_at, u128_at, u64_at, verify_damm_config_guarded, verify_damm_pool};
 
 /// 曲线池形状校验：注册与迁移两处共用同一套判定，避免「注册时按一种算法、运行时按另一种」。
 /// 偏移全部来自白名单那一行，且 `allow_curve` 已强制每一项非零 —— 没有「这一项不校验」的开关。
@@ -300,11 +300,12 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
         // （a = 本币、b = WSOL）。原来两种顺序都放行，等于给「能绑上、绑上之后三条指令全废」
         // 留了一条分支 —— 收紧成单向，坏分支从源头消失。
         let pool_key = ctx.accounts.pool.key();
+        let pool_owner = *ctx.accounts.pool.owner;
         let data = ctx.accounts.pool.try_borrow_data()?;
         // 规则与 claim_pool_fee / burn_buyback / add_liquidity_vault 共用同一个函数：
         // 传进来的这条白名单记录是哪张 config，池就必须是那张 config 派生出来的；
-        // 顺带对一次迁移后的 0.5% 费率。
-        verify_damm_pool(a, &mint_key, &pool_key, &data)?;
+        // 顺带校验 owner、判别子、长度、布局版本与迁移后的 0.5% 费率。
+        verify_damm_pool(a, &pool_owner, &mint_key, &pool_key, &data)?;
 
         let token_a = pubkey_at(&data, a.pool_token_a_mint_off as usize)?;
         let token_b = pubkey_at(&data, a.pool_token_b_mint_off as usize)?;
@@ -334,6 +335,23 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
             dbc_authority,
             FairError::CurveShapeMismatch
         );
+
+        // ---- 加固四：迁移用的 cp-amm 配置必须是「受控配置」 ----
+        // remaining[2] = cp-amm Config（池配置）。该配置的 pool_creator_authority
+        // 只要不是默认地址，第三方就无法用它建池——这才是「目标池只能由 DBC 迁移产生」
+        // 的链上证明。若换成公开配置，这里直接失败：宁可停摆，也不把永久绑定交给
+        // 一个谁都能建池的配置。
+        let damm_config = ctx
+            .remaining_accounts
+            .get(2)
+            .ok_or(FairError::CurveShapeMismatch)?;
+        let cfg_owner = *damm_config.owner;
+        let cfg_data = damm_config.try_borrow_data()?;
+        verify_damm_config_guarded(
+            &ctx.accounts.damm_program.key(),
+            &cfg_owner,
+            &cfg_data,
+        )?;
     }
 
 
