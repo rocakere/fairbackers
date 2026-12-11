@@ -8,10 +8,10 @@
 | 网络 | devnet（主网上线后同一份源码、同一套构建命令） |
 | Upgrade authority | `JAw2puwRMQ3z29sv7LnHn5x12SprJfVhCg6qQUeq4DHk`（未弃权） |
 | 指令数 | 25 |
-| 构建产物 | `fair_core.so`，702,976 B |
-| 产物 sha256 | `5499315b5fd857700f9cb2d7839701a31af8d0dc1b4a90e4f21ded6252ff0d38` |
-| 可验证哈希 | `f0563ac31f74b73a0e00361e5e649e1f868b81516f21a449199a4d467d9e786`（链上 = 重建） |
-| verify 记录 | commit `fab62682` · slot `531760348` · tx `fQKsQ2AfBSFZX9EYQCag7VWhqhwDH24HnLFpc3KfcVDQMqhfWcu9mpnV9QKsV3DiQ2QaNPB8kLimkMiY1BR18DD` |
+| 构建产物 | `fair_core.so`，707,080 B |
+| 产物 sha256 | `6a3dc5f8a0a030ace3be3859db773828ffbaf9bd59e99ccd0594471fea9c6e11` |
+| 可验证哈希 | `e27752db1455cba1b5cb229f1bb77dc29ec1277fca2e18a58034b5a9648c53d5`（链上 = 重建） |
+| verify 记录 | commit `09e65386` · slot `531905917` · tx `3ndTMSb7HNCE3T9dCmMfvgADgJFrBzs6ejYqfe8BAsWcu91NB9dGMxwipPYaAV3pmawE88c2cbVFHVpw8eZdnBjE` |
 | 工具链 | Solana/Agave **v4.4.1**（SBPF v3）+ Anchor **0.31.0** |
 | 构建命令 | `solana-verify build --library-name fair_core --arch v3` |
 
