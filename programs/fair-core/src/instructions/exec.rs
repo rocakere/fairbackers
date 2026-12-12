@@ -553,8 +553,9 @@ pub fn add_liquidity_vault(
     require!(buy_part > 0 && keep_part > 0, FairError::InvalidParameter);
 
     // 买这一半同样用地板：与回购同一个函数（读池内 sqrt_price + liquidity），
-    // 调用方给的 min_fair_out 只能加严。加池是无许可调用、可以前置组合，
-    // 所以这里尤其不能再用 vault 余额当价格。
+    // 调用方给的 min_fair_out 只能加严。加池不是无许可调用：执行人必须是 config.ops
+    // 并签名（见 AddLiquidityVault 的 operator 约束），所以这里的 adversary 是
+    // 「被控的 ops 热钥」，地板就是它作恶时的硬下限。
     let min_out = {
         let pool_data = ctx.accounts.pool.try_borrow_data()?;
         damm_pool_min_out(
