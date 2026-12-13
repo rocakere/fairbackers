@@ -2,7 +2,8 @@ use anchor_lang::prelude::*;
 
 use crate::constants::*;
 use crate::errors::FairError;
-use crate::state::{AllowedCurve, AllowedDamm, Config};
+use crate::state::{AllowedCurve, AllowedDamm, AllowedExit, Config};
+use crate::instructions::mint::{loader_owned, token_like_owner};
 use crate::utils::verify_damm_config_guarded;
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
@@ -343,5 +344,117 @@ pub struct DammToggled {
     pub program: Pubkey,
     /// 一个 program 下可以有多条记录，事件里必须带上是哪一张配置，否则链下对不上。
     pub migration_config: Pubkey,
+    pub active: bool,
+}
+
+// ---------------------------------------------------------------------------
+// External 出口登记（2026-12-13 P0-01）
+// ---------------------------------------------------------------------------
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct AllowExitArgs {
+    /// destination 的 owner program。三条出路设计已定：External 出口必须是
+    /// 某个程序持有的 PDA，owner 必须是程序 ID，不能是 System program（普通钱包）。
+    pub owner_program: Pubkey,
+}
+
+#[derive(Accounts)]
+pub struct AllowExit<'info> {
+    #[account(mut)]
+    pub admin: Signer<'info>,
+
+    #[account(seeds = [CONFIG_SEED], bump = config.bump, has_one = admin @ FairError::Unauthorized)]
+    pub config: Account<'info, Config>,
+
+    /// CHECK: 85% 的唯一收款地址。三条出路设计已定：External 必须是程序持有的 PDA。
+    pub destination: UncheckedAccount<'info>,
+
+    #[account(
+        init,
+        payer = admin,
+        space = 8 + AllowedExit::INIT_SPACE,
+        // 地址由 destination 派生：登记哪一枚账户、就只放行哪一枚，
+        // 不存在「同 owner 的别的账户也能收款」的模糊地带。
+        seeds = [ALLOWED_EXIT_SEED, destination.key().as_ref()],
+        bump
+    )]
+    pub allowed_exit: Account<'info, AllowedExit>,
+
+    pub system_program: Program<'info, System>,
+}
+
+pub fn allow_exit(ctx: Context<AllowExit>, args: AllowExitArgs) -> Result<()> {
+    let dest = &ctx.accounts.destination;
+    let owner = *dest.owner;
+    require!(
+        owner == args.owner_program,
+        FairError::InvalidParameter
+    );
+    // 出口账户必须是一枚「活账户」：可执行程序账户不行（升级权可直接提走余额），
+    // 本协议自有账户不行（等于把 85% 绕回协议），代币账户不行（authority 可关闭并取走租金），
+    // 升级加载器 / ProgramData 不行。
+    require!(!dest.executable, FairError::InvalidParameter);
+    require!(
+        !token_like_owner(&owner) && owner != crate::ID && !loader_owned(&owner),
+        FairError::InvalidParameter
+    );
+    // 三条出路设计已定：External 出口必须是程序持有的 PDA，普通钱包（System-owned）一律不接受。
+    // 由程序持有的账户不能靠「关户」把余额取走（多数程序账户由代码约束），也比单个私钥更难被单点攻破。
+    require!(
+        owner != anchor_lang::system_program::ID,
+        FairError::InvalidParameter
+    );
+    // 程序持有的 PDA 必须是租金豁免的活账户，否则随时可能被关掉。
+    require!(
+        anchor_lang::solana_program::rent::Rent::get()?
+            .is_exempt(dest.lamports(), dest.data_len()),
+        FairError::InvalidParameter
+    );
+
+    let a = &mut ctx.accounts.allowed_exit;
+    a.destination = dest.key();
+    a.owner_program = owner;
+    a.active = true;
+    a.bump = ctx.bumps.allowed_exit;
+    emit!(ExitAllowed {
+        destination: a.destination,
+        owner_program: a.owner_program,
+    });
+    Ok(())
+}
+
+#[derive(Accounts)]
+pub struct ToggleExit<'info> {
+    pub admin: Signer<'info>,
+
+    #[account(seeds = [CONFIG_SEED], bump = config.bump, has_one = admin @ FairError::Unauthorized)]
+    pub config: Account<'info, Config>,
+
+    #[account(
+        mut,
+        seeds = [ALLOWED_EXIT_SEED, allowed_exit.destination.as_ref()],
+        bump = allowed_exit.bump
+    )]
+    pub allowed_exit: Account<'info, AllowedExit>,
+}
+
+pub fn set_exit_active(ctx: Context<ToggleExit>, active: bool) -> Result<()> {
+    ctx.accounts.allowed_exit.active = active;
+    emit!(ExitToggled {
+        destination: ctx.accounts.allowed_exit.destination,
+        active,
+    });
+    Ok(())
+}
+
+#[event]
+pub struct ExitAllowed {
+    pub destination: Pubkey,
+    pub owner_program: Pubkey,
+}
+
+#[event]
+pub struct ExitToggled {
+    pub destination: Pubkey,
     pub active: bool,
 }

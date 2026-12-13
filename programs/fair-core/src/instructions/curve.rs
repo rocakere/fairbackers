@@ -128,6 +128,17 @@ pub struct BindPool<'info> {
     )]
     pub allowed_damm: Account<'info, AllowedDamm>,
 
+    /// 首次绑池的执行人：必须是 `config.ops`。
+    ///
+    /// 绑池这一步本质上是「选仓」：`TokenConfig.pool` 一旦写入就被 `PoolAlreadyBound` 封死，
+    /// 选错不可恢复，而 cp-amm 允许任何人在同一个池上开自己的 position。
+    /// 2026-12-13 本地实测：攻击者自建仓 → 永久锁定 1 份流动性 → 调 bind_pool，
+    /// 协议把攻击者的仓记成了自己的迁移仓。所以这一步不能由任何人触发。
+    ///
+    /// 注意：这不是「链上证明该仓由本次迁移创建」。真正的证明需要迁移指令内省，
+    /// 超出单补丁范围；本轮用「ops 授权的首次绑定」收敛，残余风险是 ops 私钥失陷。
+    pub operator: Signer<'info>,
+
     /// CHECK: 外部 AMM 程序
     pub damm_program: UncheckedAccount<'info>,
 
@@ -151,6 +162,13 @@ pub struct BindPool<'info> {
 
 pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
     require!(!ctx.accounts.config.paused, FairError::Paused);
+    // 选仓权限：必须是 config.ops。除 ops 之外的任何地址（含 admin）都不行 ——
+    // admin 管升级与升级权，ops 管资金动作，两者不混。
+    require_keys_eq!(
+        ctx.accounts.operator.key(),
+        ctx.accounts.config.ops,
+        FairError::Unauthorized
+    );
     let a = &ctx.accounts.allowed_damm;
     require!(a.active, FairError::DammNotAllowed);
     require_keys_eq!(
@@ -273,10 +291,14 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
     //
     // 注意：**不能用 pool.creator 当防抢先的证明**。cp-amm 的 initializePool 里 creator
     // 是非 signer 字段，调用方想填谁就填谁（第三轮复核 2026-12-10 指出，旧注释这里写错了）。
-    // 真正的保证是这三条叠加：
+    // 真正的保证是这四条叠加：
     //   1) 池地址必须等于上面那个 PDA 派生值 —— 任何人无法在别的地址上造出「同名池」；
     //   2) position NFT 的 owner 必须是本币自己的保管人（config / token_config）；
-    //   3) position 的 permanent_locked_liquidity 必须与池上登记的永久锁量一致。
+    //   3) position 的 permanent_locked_liquidity 必须 > 0（空仓可被 creator 随时撤走）；
+    //   4) 调用者必须是 config.ops（选仓权收口，2026-12-13 P0-2 修复）。
+    // 第 3 条**不是**「等于池上登记的永久锁量」：池总永久锁量是各仓累加值，
+    // 任何人在同一池上锁一笔粉尘就能让等式永久不成立，反而变成低成本拒绑。
+    // 因此不引入池总锁量登记，也就不需要在 AllowedDamm 里加偏移。
     // 抢先初始化一个 **PDA 地址** 上的池是做不到的：那个地址只能由 cp-amm 自己签出来。
     {
         // DBC 程序地址不写死：curve_pool 的 owner 就是它（建币时已按白名单校验过），

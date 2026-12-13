@@ -5,7 +5,7 @@ use anchor_spl::token_interface::{Mint, TokenAccount, TokenInterface};
 use crate::constants::*;
 use crate::errors::FairError;
 use crate::instructions::curve::verify_curve_pool;
-use crate::state::{AllowedCurve, Config, ExitMode, LaunchReceipt, TokenConfig};
+use crate::state::{AllowedCurve, AllowedExit, Config, ExitMode, LaunchReceipt, TokenConfig};
 use crate::utils::{pubkey_at, u64_at};
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
@@ -13,6 +13,23 @@ pub struct TokenMeta {
     pub name: [u8; 32],
     pub symbol: [u8; 10],
     pub uri: [u8; 200],
+}
+
+/// 出口账户的 owner 若落在代币程序上，就是一枚可以被 authority 关闭并取走租金的
+/// 普通代币账户 —— 对外承诺的 85% 落点随时会消失，一律拒绝。
+pub(crate) fn token_like_owner(owner: &Pubkey) -> bool {
+    *owner == anchor_spl::token::ID || *owner == anchor_spl::token_2022::ID
+}
+
+/// 升级加载器（BPFLoaderUpgradeable / BPFLoader2 / BPFLoader）持有的是 ProgramData 一类
+/// 可回收账户：程序升级权可以把余额转走，同样不能作为出口落点。
+pub(crate) fn loader_owned(owner: &Pubkey) -> bool {
+    use anchor_lang::solana_program::bpf_loader;
+    use anchor_lang::solana_program::bpf_loader_deprecated;
+    use anchor_lang::solana_program::bpf_loader_upgradeable;
+    *owner == bpf_loader_upgradeable::ID
+        || *owner == bpf_loader::ID
+        || *owner == bpf_loader_deprecated::ID
 }
 
 /// 注册一枚「已经存在」的币：mint 由曲线程序在它自己的建池指令里铸造并一次性铸满，
@@ -320,30 +337,75 @@ pub fn create_child_token(
     );
 
     // 三个出口都开放（Creator 0 / MotherLiquidity 1 / External 2）。
-    // External 沿用版本0 的口径：85% 直接付给 creator 指定的那个账户（它必须由某个程序
-    // 控制，不能是普通钱包），合约只做转账、不 CPI 调外部程序 —— 没有跨程序调用，就没有
-    // 外部程序返错把分账整笔回滚的风险。
+    // External 的 85% 直接付给 creator 在 AllowedExit 里预登记的唯一地址（由 admin 治理登记），
+    // 合约只做转账、不 CPI 调外部程序 —— 没有跨程序调用，就没有外部程序返错把分账整笔回滚的风险。
+    // 2026-12-13 复核补正（第二版）：三条出路设计已定，External 出口必须是程序持有的 PDA。
+    // 普通钱包（System-owned）不再允许：登记时即拒，避免 85% 落到单个私钥上。
+    // 反对“任意同 owner 账户”放行。
+    // 注意 set_exit_active(false) 只影响以后新建的币，不会停止已发行的 External 币继续向原地址分账。
     match exit_mode {
         ExitMode::External => {
             require!(exit_program != Pubkey::default(), FairError::InvalidExitMode);
-            let ai = ctx
+            // 2026-12-13 复核 P0-01：此前 remaining_accounts[0] 同时被要求
+            // `== exit_program` 和 `!= exit_program`，两条互斥，任何 External 创建都必失败。
+            // 现在账户面固定为两枚：
+            //   [0] AllowedExit PDA（由 destination 派生，admin 预登记）
+            //   [1] destination 本身（85% 的唯一收款地址，写进 TokenConfig.exit_program）
+            // 没有任何「同 owner 的任意账户」可以替代，登记哪一枚就只能付给哪一枚。
+            let allowed_ai = ctx
                 .remaining_accounts
                 .first()
                 .ok_or(FairError::InvalidExitMode)?;
-            require_keys_eq!(*ai.key, exit_program, FairError::InvalidParameter);
-            // 「必须由某个程序控制」只写成 ≠System-owned 是不够的，两种东西能混进来：
-            //   1. 可执行程序账户本身（executable）——钱进程序账户，升级权限就能提走；
-            //   2. 本协议自己的 PDA（config / token_config / 各金库，owner 都是本程序）——
-            //      等于把 85% 绕回协议侧，与 creator 的承诺不符。
-            // 合法的落点是「外部程序持有的 PDA」：非可执行、owner 是别的程序。
-            require!(
-                *ai.owner != anchor_lang::system_program::ID,
+            let dest_ai = ctx
+                .remaining_accounts
+                .get(1)
+                .ok_or(FairError::InvalidExitMode)?;
+            require_keys_eq!(*dest_ai.key, exit_program, FairError::InvalidParameter);
+
+            let (expected_exit, exit_bump) = Pubkey::find_program_address(
+                &[ALLOWED_EXIT_SEED, dest_ai.key.as_ref()],
+                &crate::ID,
+            );
+            require_keys_eq!(*allowed_ai.key, expected_exit, FairError::InvalidParameter);
+            require_keys_eq!(
+                *allowed_ai.owner,
+                crate::ID,
                 FairError::InvalidParameter
             );
-            require!(!ai.executable, FairError::InvalidParameter);
-            require!(*ai.owner != crate::ID, FairError::InvalidParameter);
+            let allowed = AllowedExit::try_deserialize(&mut &allowed_ai.data.borrow()[..])
+                .map_err(|_| error!(FairError::InvalidParameter))?;
+            require!(allowed.active, FairError::InvalidParameter);
             require!(
-                ai.lamports() >= anchor_lang::solana_program::rent::Rent::get()?.minimum_balance(0),
+                allowed.bump == exit_bump,
+                FairError::InvalidParameter
+            );
+            require_keys_eq!(allowed.destination, exit_program, FairError::InvalidParameter);
+            require_keys_eq!(
+                allowed.owner_program,
+                *dest_ai.owner,
+                FairError::InvalidParameter
+            );
+
+            // destination 本体的结构约束（与登记时同口径，防止登记后被改属性）：
+            // 不能是可执行程序账户、本协议自有账户、代币账户、升级加载器账户。
+            // 2026-12-13 第二批复核：三条出路设计已定，External 出口必须是程序持有的 PDA。
+            // 这里再拒一次 System-owned —— 即使链上遗留着旧版（允许普通钱包）登记的 AllowedExit，
+            // 升级后也不能拿它建币；不能只靠登记端拦截。
+            require!(
+                *dest_ai.owner != anchor_lang::system_program::ID,
+                FairError::InvalidParameter
+            );
+            require!(!dest_ai.executable, FairError::InvalidParameter);
+            require!(
+                !token_like_owner(dest_ai.owner)
+                    && *dest_ai.owner != crate::ID
+                    && !loader_owned(dest_ai.owner),
+                FairError::InvalidParameter
+            );
+            // 按该账户实际 data 长度判断租金豁免（旧写法 minimum_balance(0) 会低估有数据的 PDA）。
+            require!(
+                anchor_lang::solana_program::rent::Rent::get()?
+                    .is_exempt(dest_ai.lamports(), dest_ai.data_len()),
                 FairError::InvalidParameter
             );
         }
@@ -452,3 +514,4 @@ pub struct LaunchRecorded {
     pub is_mother: bool,
     pub raised_lamports: u64,
 }
+

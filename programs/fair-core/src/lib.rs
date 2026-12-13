@@ -87,6 +87,15 @@ pub mod fair_core {
         instructions::whitelist::set_damm_active(ctx, active)
     }
 
+    /// External 出口登记：每枚收款地址一条记录，PDA 由地址派生。
+    pub fn allow_exit(ctx: Context<AllowExit>, args: AllowExitArgs) -> Result<()> {
+        instructions::whitelist::allow_exit(ctx, args)
+    }
+
+    pub fn set_exit_active(ctx: Context<ToggleExit>, active: bool) -> Result<()> {
+        instructions::whitelist::set_exit_active(ctx, active)
+    }
+
     // ---------- 分账 ----------
     /// 从曲线池里把 creator 那 80% 手续费领进 TokenConfig，再分账。
     /// 没有这一条，曲线期的钱永远躺在池子里——creator 是 TokenConfig PDA，只有本程序签得出。

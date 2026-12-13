@@ -186,6 +186,24 @@ pub struct AllowedDamm {
     pub bump: u8,
 }
 
+/// External 出口的精确登记：一笔 External 子币的 85% 只允许付给 `destination` 这一枚账户。
+///
+/// 2026-12-13 复核 P0-01：此前只按「owner 是某个程序」放行，既没有登记表，也把
+/// `remaining_accounts[0]` 同时要求等于、又不等于 `exit_program`，正常路径必失败。
+/// 现在改成「治理登记 + 精确地址」：PDA 由 destination 派生，登记时必须现场核对该账户
+/// 的 owner 就是 `owner_program`，且不是可执行程序 / 本协议自有账户 / 代币账户 /
+/// 升级加载器账户。分红地址一旦换人，需要新登记一条，不存在改字段绕过的路径。
+#[account]
+#[derive(InitSpace)]
+pub struct AllowedExit {
+    /// 85% 的唯一收款地址（写入 TokenConfig.exit_program 的那一枚）。
+    pub destination: Pubkey,
+    /// destination 的 owner program（普通钱包就是 System program）。
+    pub owner_program: Pubkey,
+    pub active: bool,
+    pub bump: u8,
+}
+
 /// 每次发射的凭据，防重复记账。
 #[account]
 #[derive(InitSpace)]

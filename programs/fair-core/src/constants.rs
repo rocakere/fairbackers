@@ -7,6 +7,8 @@ pub const CONFIG_SEED: &[u8] = b"config";
 pub const TOKEN_CONFIG_SEED: &[u8] = b"token_config";
 pub const ALLOWED_CURVE_SEED: &[u8] = b"allowed_curve";
 pub const ALLOWED_DAMM_SEED: &[u8] = b"allowed_damm";
+/// External 出口登记的 PDA 前缀（由 destination 一枚账户派生）。
+pub const ALLOWED_EXIT_SEED: &[u8] = b"allowed_exit";
 pub const LAUNCH_RECEIPT_SEED: &[u8] = b"launch_receipt";
 pub const DIVIDEND_ROUND_SEED: &[u8] = b"dividend_round";
 pub const DIVIDEND_CLAIM_SEED: &[u8] = b"dividend_claim";
