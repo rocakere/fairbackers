@@ -1,10 +1,10 @@
-//! 自拼 CPI 与字节读取工具。不引入任何第三方 SDK。
+//! Hand-rolled CPI helpers and byte readers. No third-party SDK is pulled in.
 
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::instruction::{AccountMeta, Instruction};
 use anchor_lang::solana_program::program::invoke_signed;
 
-/// 代币转账（Token / Token-2022 指令 3）。
+/// Token transfer (Token / Token-2022 instruction 3).
 pub fn transfer_signed<'info>(
     token_program: &AccountInfo<'info>,
     from: &AccountInfo<'info>,
@@ -35,7 +35,7 @@ pub fn transfer_signed<'info>(
     Ok(())
 }
 
-/// 销毁（Token 指令 8）：真正减少流通量，需要持有者签名。
+/// Burn (Token instruction 8): really reduces the supply and requires the holder's signature.
 pub fn burn_signed<'info>(
     token_program: &AccountInfo<'info>,
     account: &AccountInfo<'info>,
@@ -66,7 +66,7 @@ pub fn burn_signed<'info>(
     Ok(())
 }
 
-/// 关闭代币账户并把租金 lamports 退到指定账户（Token 指令 9）。也是 wSOL 的解包方式。
+/// Close a token account and send its rent lamports to the given account (Token instruction 9). This is also how wSOL is unwrapped.
 pub fn close_account_signed<'info>(
     token_program: &AccountInfo<'info>,
     account: &AccountInfo<'info>,
@@ -93,7 +93,7 @@ pub fn close_account_signed<'info>(
     Ok(())
 }
 
-/// 从任意账户 data 的 off 处读一个 Pubkey。
+/// Read a Pubkey at offset off in any account's data.
 pub fn pubkey_at(data: &[u8], off: usize) -> Result<Pubkey> {
     require!(data.len() >= off + 32, crate::errors::FairError::CurveShapeMismatch);
     let mut buf = [0u8; 32];
@@ -101,7 +101,7 @@ pub fn pubkey_at(data: &[u8], off: usize) -> Result<Pubkey> {
     Ok(Pubkey::new_from_array(buf))
 }
 
-/// 从任意账户 data 的 off 处读一个小端 u64。
+/// Read a little-endian u64 at offset off in any account's data.
 pub fn u64_at(data: &[u8], off: usize) -> Result<u64> {
     require!(data.len() >= off + 8, crate::errors::FairError::CurveShapeMismatch);
     let mut buf = [0u8; 8];
@@ -109,7 +109,7 @@ pub fn u64_at(data: &[u8], off: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
-/// 从任意账户 data 的 off 处读一个小端 u128。
+/// Read a little-endian u128 at offset off in any account's data.
 pub fn u128_at(data: &[u8], off: usize) -> Result<u128> {
     require!(data.len() >= off + 16, crate::errors::FairError::CurveShapeMismatch);
     let mut buf = [0u8; 16];
@@ -117,7 +117,7 @@ pub fn u128_at(data: &[u8], off: usize) -> Result<u128> {
     Ok(u128::from_le_bytes(buf))
 }
 
-/// 按 bps 切分，余数全部落到最后一个分片，保证合计恒等于入参。
+/// Split by bps with the whole remainder going to the last share, so the parts always sum to the input.
 pub fn split_bps(total: u64, parts: &[u16]) -> [u64; 4] {
     let mut out = [0u64; 4];
     let mut used = 0u64;
@@ -134,11 +134,11 @@ pub fn split_bps(total: u64, parts: &[u16]) -> [u64; 4] {
     out
 }
 
-/// DAMM 池必须正好是「这条白名单记录的 `migration_config` 派生出来的那一个」。
+/// The DAMM pool must be exactly the one derived from this whitelist record's migration_config.
 ///
-/// 只校验 `active` + `program` 是不够的：改成「一个 program 下多条 config 记录」之后，
-/// 随便传一条已登记记录都能通过，等于把校验退化成「本程序登记过某个 config」。
-/// 这里用传入记录自己的 config 现场派生，位数不够就报错，与 `bind_pool` 同一套规则。
+/// Checking only active and program is not enough: once several config records can exist under one program, any registered record would pass and the check would degrade into this program once registered some config. Here the pool is derived on the spot from the passed record's own config and an error is raised if it does not match, the same rule as bind_pool.
+
+
 pub fn verify_damm_pool(
     allowed: &crate::state::AllowedDamm,
     pool_owner: &Pubkey,
@@ -146,9 +146,9 @@ pub fn verify_damm_pool(
     pool: &Pubkey,
     pool_data: &[u8],
 ) -> Result<()> {
-    // 账户身份先在字节层钉死：owner 必须是这条记录登记的外部程序，
-    // 判别子必须是 account:Pool，长度必须覆盖当前布局，版本必须是本程序支持的那一版。
-    // 四项任一不符即拒——外部程序换布局后宁可停摆，也不能按错位偏移继续读费率和报价。
+    // Account identity is pinned at the byte level first: owner must be the external program in this record, the discriminator must be account Pool, the length must cover the current layout and the version must be one this program supports. Any of the four failing is a rejection, because once the external program changes layout it is better to halt than to keep reading fees and quotes at wrong offsets.
+
+
     require_keys_eq!(
         *pool_owner,
         allowed.program,
@@ -168,8 +168,8 @@ pub fn verify_damm_pool(
         crate::errors::FairError::CurveShapeMismatch
     );
 
-    // 两个 mint 的先后不在本程序里假设：链上池可能是 (本币, WSOL)，也可能反过来。
-    // 地址由 (config, 本币, WSOL) 唯一确定，顺序不给出任何可乘之机。
+    // The order of the two mints is not assumed here: the on-chain pool may be (this token, WSOL) or the reverse. The address is uniquely determined by (config, this token, WSOL), so the order offers no opening.
+
     let derive = |first: &Pubkey, second: &Pubkey| {
         Pubkey::find_program_address(
             &[
@@ -188,11 +188,11 @@ pub fn verify_damm_pool(
         crate::errors::FairError::CurveShapeMismatch
     );
 
-    // 迁移后 0.5% 的费率写在「池」上（不是 cp-amm 的 config）。
-    // 偏移与真值都来自这张白名单记录：外部程序一旦换布局，新增一条记录即可适配，
-    // 不需要改字节码（版本0 就是写死在这里，弃权后外部一变就停摆）。
-    // 读的是池上的真值而不是 config：外部程序里确实有一条 `update_pool_fees` 能直接改池，
-    // 我们没有它的 operator 权、也拦不住别人改，能做的最强保护是「一旦变了就拒绝继续分账」。
+    // The 0.5% rate after migration is stored on the pool, not on cp-amm's config. Both the offset and the expected value come from this whitelist record, so an external layout change only needs a new record instead of a bytecode change (version 0 hardcoded it here and halted as soon as the external side changed after renouncement). The value is read from the pool rather than from the config because the external program does have an update_pool_fees that changes the pool directly; we do not hold its operator right and cannot stop others from calling it, so the strongest protection available is to refuse further splitting the moment it changes.
+
+
+
+
     let fee_off = allowed.pool_cliff_fee_off as usize;
     require!(
         pool_data.len() >= fee_off + 8,
@@ -209,20 +209,20 @@ pub fn verify_damm_pool(
     Ok(())
 }
 
-/// 迁移用的 cp-amm `Config` 必须**同时**是白名单登记的那一张、归 DAMM 程序所有、
-/// 长度与判别子正确、且 `pool_creator_authority` 等于本池 DBC 程序的 `pool_authority`。
+/// The cp-amm Config used for migration must at the same time be the one registered in the whitelist, be owned by the DAMM program, have the right length and discriminator, and have pool_creator_authority equal to this pool's DBC program pool_authority.
+
 ///
-/// 四个等值/形状断言缺一不可：
-/// 1. `config.key == AllowedDamm.migration_config`：只查 owner 时，cp-amm 名下任何一张
-///    受控 config 都能冒充（主网可能有多个 config，权限人不同）；
-/// 2. `owner == damm_program`：防同地址伪造；
-/// 3. 判别子 + 长度：防 cp-amm 名下非 Config 账户（如 Pool、Position）被当成配置；
-/// 4. `pool_creator_authority == PDA(["pool_authority"], DBC)`：这一条才真正证明
-///    「该 config 只允许 DBC 程序建池」。只验「非默认地址」证明的是「有人控着」，
-///    控的人可以不是 DBC——第三方能用自己的受控 config 抢建池。
+/// All four equality and shape assertions are required: 1. config.key must equal AllowedDamm.migration_config, since checking only the owner would let any controlled config under cp-amm impersonate it and mainnet may have several configs with different authorities; 2. owner must equal damm_program, against same-address forgery; 3. discriminator and length, against non-Config accounts under cp-amm such as Pool or Position being taken as the config; 4. pool_creator_authority must equal the PDA of pool_authority under DBC, and only this one really proves that the config only lets the DBC program create pools. Checking merely that it is non-default only proves somebody controls it, and that somebody need not be DBC, so a third party could front-run pool creation with its own controlled config.
+
+
+
+
+
+
+
 ///
-/// 若主网 config 的该字段仍指向别的程序（例如换了 DBC 版本），绑池会明确失败为
-/// `DammConfigAuthorityMismatch`，而不是靠「非默认」蒙过去。
+/// If the mainnet config still points that field at another program, for example after switching the DBC version, binding fails explicitly as DammConfigAuthorityMismatch instead of slipping through on non-default.
+
 pub fn verify_damm_config_guarded(
     damm_program: &Pubkey,
     expected_config: &Pubkey,
@@ -257,16 +257,16 @@ pub fn verify_damm_config_guarded(
     Ok(())
 }
 
-/// cp-amm 报价地板：按**池账户内部状态**（sqrt_price + liquidity）算这笔换出量的
-/// 保守下限，再打滑点折扣。
+/// cp-amm quote floor: compute a conservative lower bound for this swap's output from the pool account's internal state (sqrt_price and liquidity), then apply the slippage discount.
+
 ///
-/// 为什么不能用两个 vault 的代币余额做恒定乘积：vault 是普通代币账户，任何人
-/// 都能往里转币。前置一笔 WSOL 转进 quote vault 就能把算出来的地板压低，
-/// 前置一笔本币转进 base vault 又能把地板抬到市价之上（正常单被拒）。
-/// 池账户里的 `sqrt_price` / `liquidity` 只能通过真实成交或加撤流动性改变，
-/// 后者需要 position NFT，前者要真金白银把价格推走，低成本操纵这条路被堵住。
+/// Why the constant product of the two vault token balances cannot be used: the vaults are ordinary token accounts that anyone can transfer into. A WSOL transfer into the quote vault in front lowers the computed floor, while a token transfer into the base vault raises it above market and normal orders get rejected. The pool account's sqrt_price and liquidity only change through real trades or liquidity adds and withdrawals, the latter needing the position NFT and the former needing real money to move the price, so cheap manipulation is closed off.
+
+
+
+
 ///
-/// 128×128 → 256 位无符号乘法，返回 `(hi, lo)`。只用 `u128` 基础运算，不引入新依赖。
+/// 128x128 into 256-bit unsigned multiplication, returning (hi, lo). Only u128 primitives are used, with no new dependency.
 fn umul128(a: u128, b: u128) -> (u128, u128) {
     const M: u128 = u64::MAX as u128;
     let a0 = a & M;
@@ -283,7 +283,7 @@ fn umul128(a: u128, b: u128) -> (u128, u128) {
     (hi, lo)
 }
 
-/// 256 / 128 向下取整。商超出 `u128` 或除数为零时返回 `None`（调用方转成显式错误）。
+/// Floor division of 256 by 128 bits. Returns None when the quotient exceeds u128 or the divisor is zero, and callers turn that into an explicit error.
 fn udiv256(hi: u128, lo: u128, d: u128) -> Option<u128> {
     if d == 0 || hi >= d {
         return None;
@@ -302,29 +302,29 @@ fn udiv256(hi: u128, lo: u128, d: u128) -> Option<u128> {
     Some(q)
 }
 
-/// `a * b / c`，中间量走 256 位。溢出、除零、商超界一律返回 `None`。
+/// a * b / c with 256-bit intermediates. Overflow, division by zero and an out-of-range quotient all return None.
 fn mul_div(a: u128, b: u128, c: u128) -> Option<u128> {
     let (hi, lo) = umul128(a, b);
     udiv256(hi, lo, c)
 }
 
-/// 单区间（迁移池是全区间单一 position）恒定乘积换出量的闭式解：
-///   买 A 用 B：`out = Δb·L / (L·√P + Δb) · 2^64/√P`，实现上先算 `z = L·√P/2^64`，
-///   再 `out = (Δb·L/(z+Δb))·2^64/√P`，全程 256 位中间量。
+/// Closed form for a single-range swap output, the migrated pool being one full-range position: buying A with B gives out = delta_b * L / (L * sqrtP + delta_b) * 2^64 / sqrtP, implemented by first computing z = L * sqrtP / 2^64 and then out = (delta_b * L / (z + delta_b)) * 2^64 / sqrtP, with 256-bit intermediates throughout.
+
+
 ///
-/// 为什么不按官方 `getNextSqrtPriceFromInput` 的「先推价、再算差」两步写：
-/// cp-amm 的纯函数把流动性按**两个 mint 的小数位比例**缩放过（本池 FAIR 6 位、WSOL 9 位，
-/// 官方内部 L 比池账户里的原始 L 小 10^3）。直接把池里的原始 L 喂给两步法，价格推进会被
-/// 缩小 1000 倍：1 SOL 的 Δs 只有 1 个最小单位、5 SOL 的 Δs 直接取整成 0，算出来的
-/// 换出量是 0 —— 合约会以 `PoolNotBound` 拒掉所有正常单。2026-12-11 试过这条路，
-/// 在这里记一笔，避免以后有人再「对齐」回两步法。
-/// 闭式解与官方单区间公式是同一代数式，差别只在取整点；实测与官方 SDK 含费报价的
-/// 差距 = 基础费 0.5% + 动态费（本地迁移池实测合计 2.411%）。第六轮复核定量算过：
-/// 只留 300 bps 时，地板已占官方可成交量的 99.4%，仅剩 0.6% 余量，费率或价格一动
-/// 就会翻转成「地板高于真实可成交量」的永久 revert。因此 `MAX_SLIPPAGE_BPS` 取 600，
-/// 让 2.411% 费差之后仍有缓冲。本函数仍是**地板**而不是报价器：乘 `1 - slip_bps`
-/// 之后才作为 `min_out`，费率漏算只会抬高估算、让正常单被拒（fail-closed），
-/// 不会低价放行；正解（先扣费再打滑点）需要改指令参数，留给 v1.1。
+/// Why the official two-step getNextSqrtPriceFromInput, move the price and then take the difference, is not used: cp-amm's pure functions scale liquidity by the decimals ratio of the two mints, and in this pool that is FAIR with 6 decimals and WSOL with 9, so the official internal L is 10^3 smaller than the raw L in the pool account. Feeding the pool's raw L into the two-step method shrinks the price movement 1000 times: a 1 SOL delta becomes a single base unit and a 5 SOL delta rounds to 0, so the computed output is 0 and the contract would reject every normal order with PoolNotBound. This path was tried on 2026-12-11 and is recorded here so nobody aligns back to the two-step method. The closed form and the official single-range formula are the same algebraic expression, differing only in where rounding happens; measured against the official SDK quote including fees the gap is the 0.5% base fee plus the dynamic fee, 2.411% in total on the local migrated pool. The sixth review round quantified it: with only 300 bps the floor already equals 99.4% of the official tradeable amount, leaving 0.6% of headroom, so any move in fee or price would flip it into a permanent revert with the floor above the real tradeable amount. MAX_SLIPPAGE_BPS is therefore 600, leaving a buffer after the 2.411% fee gap. This function is still a floor, not a quoter: it is multiplied by 1 - slip_bps and then used as min_out, so an under-estimated fee only raises the estimate and rejects normal orders (fail-closed) rather than letting them through cheaply, while the correct order of fee first and then slippage needs an instruction-parameter change and is left for v1.1.
+
+
+
+
+
+
+
+
+
+
+
+
 pub fn damm_pool_min_out(
     allowed: &crate::state::AllowedDamm,
     pool_data: &[u8],
@@ -346,16 +346,16 @@ pub fn damm_pool_min_out(
     let amt = amount_in as u128;
     let q64: u128 = 1u128 << 64;
 
-    // 中间量全程 256 位（`mul_div`）。任何一步溢出都必须显式失败：
-    // 静默退回边际价会让地板「看起来算出来了」，实际已脱离真实成交曲线。
+    // Intermediates are 256-bit throughout (mul_div). Every overflow must fail explicitly; silently falling back to the marginal price would make the floor look computed while it has already left the real trading curve.
+
     let out: u128 = if wsol_is_a {
-        // 卖 A（SOL）换 B：x = Δa·√P/2^64；out = (Δa·L/(L+x))·√P/2^64
+        // Sell A (SOL) for B: x = delta_a * sqrtP / 2^64; out = (delta_a * L / (L + x)) * sqrtP / 2^64
         let x = mul_div(amt, s, q64).ok_or(error!(FairError::MathOverflow))?;
         let denom = l.checked_add(x).ok_or(error!(FairError::MathOverflow))?;
         let scaled = mul_div(amt, l, denom).ok_or(error!(FairError::MathOverflow))?;
         mul_div(scaled, s, q64).ok_or(error!(FairError::MathOverflow))?
     } else {
-        // 用 B（SOL）买 A：z = L·√P/2^64；out = (Δb·L/(z+Δb))·2^64/√P
+        // Buy A with B (SOL): z = L * sqrtP / 2^64; out = (delta_b * L / (z + delta_b)) * 2^64 / sqrtP
         let z = mul_div(l, s, q64).ok_or(error!(FairError::MathOverflow))?;
         let denom = z.checked_add(amt).ok_or(error!(FairError::MathOverflow))?;
         let scaled = mul_div(amt, l, denom).ok_or(error!(FairError::MathOverflow))?;
@@ -368,7 +368,7 @@ pub fn damm_pool_min_out(
     u64::try_from(floor).map_err(|_| error!(FairError::MathOverflow))
 }
 
-/// 程序自有账户之间的 lamport 划转。不能走 system_program::transfer（那是系统账户专用）。
+/// Lamport transfer between accounts owned by this program. system_program::transfer cannot be used here, since that one is for system accounts.
 pub fn move_lamports<'info>(
     from: &AccountInfo<'info>,
     to: &AccountInfo<'info>,
@@ -398,10 +398,10 @@ pub fn move_lamports<'info>(
 mod tests {
     use super::*;
 
-    // 这些负例在链上造不出来：`allowed_damm` 的 PDA 由 (program, config) 决定，
-    // 本地只克隆到 cp-amm 的一张 Config，换 dbcProgram 的用例会先撞
-    // System「account already in use」，走不到 authority 比较。这里直接喂构造的
-    // 328 字节 Config 缓冲，把四个等值/形状断言逐个钉死。
+    // These negative cases cannot be produced on-chain: the allowed_damm PDA is determined by (program, config) and the local validator only clones one cp-amm Config, so a case that changes dbcProgram hits System account already in use before reaching the authority comparison. Constructed 328-byte Config buffers are fed in directly instead, pinning each of the four equality and shape assertions.
+
+
+
     const DAMM: Pubkey = Pubkey::new_from_array([7u8; 32]);
     const DBC: Pubkey = Pubkey::new_from_array([9u8; 32]);
     const CFG: Pubkey = Pubkey::new_from_array([3u8; 32]);
@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn damm_config_authority_must_be_dbc() {
-        // 受控但不是 DBC：authority 是一个随机地址（非默认），必须失败在 6048
+        // Controlled but not DBC: the authority is a random non-default address and the call must fail with 6048
         let buf = cfg_buf(Pubkey::new_from_array([5u8; 32]), crate::constants::DAMM_CONFIG_DISC, 328);
         let e = err_name(verify_damm_config_guarded(&DAMM, &CFG, &CFG, &DAMM, &buf, &DBC));
         assert!(e.contains("DammConfigAuthorityMismatch"), "{e}");

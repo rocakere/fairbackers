@@ -1,10 +1,10 @@
-//! FAIR 平台核心程序（第六世界）。
+//! FAIR platform core program (world 6).
 //!
-//! 设计依据：`设计清单.docx`。硬口径：
-//! - 除 WSOL_MINT 与自有金库/自有 PDA 外，程序内不出现任何外部地址字面量；
-//! - 母子币总量各 10 亿，由曲线程序在建池指令里一次性铸满，本程序只认 mint、不铸币；
-//! - 税率、分账比例、预留比例全部写死，无 setter；
-//! - 外部程序（DBC / DAMM / 第三方出口）一律经白名单账户引入，运行期只读白名单。
+//! Design basis: the design checklist document. Hard rules: apart from WSOL_MINT and our own vaults and PDAs, no external address literal appears in the program; mother and child tokens are 1,000,000,000 each, minted in one go by the curve program inside its pool-creation instruction, and this program only recognizes the mint without minting; tax rates, split ratios and reserve ratios are all hardcoded with no setter; external programs (DBC, DAMM, third-party exits) are always introduced through whitelist accounts and only the whitelist is read at runtime.
+
+
+
+
 
 use anchor_lang::prelude::*;
 
@@ -23,7 +23,7 @@ use state::ExitMode;
 pub mod fair_core {
     use super::*;
 
-    // ---------- 管理 ----------
+    // ---------- administration ----------
     pub fn initialize_config(ctx: Context<InitializeConfig>, args: InitConfigArgs) -> Result<()> {
         instructions::admin::initialize_config(ctx, args)
     }
@@ -55,7 +55,7 @@ pub mod fair_core {
         instructions::admin::set_ops(ctx, new_ops)
     }
 
-    // ---------- 铸造 ----------
+    // ---------- minting ----------
     pub fn create_mother_mint(ctx: Context<CreateMotherMint>, meta: TokenMeta) -> Result<()> {
         instructions::mint::create_mother_mint(ctx, meta)
     }
@@ -70,7 +70,7 @@ pub mod fair_core {
         instructions::mint::create_child_token(ctx, meta, exit_mode, exit_program, exit_data_hash)
     }
 
-    // ---------- 白名单 ----------
+    // ---------- whitelist ----------
     pub fn allow_curve(ctx: Context<AllowCurve>, args: AllowCurveArgs) -> Result<()> {
         instructions::whitelist::allow_curve(ctx, args)
     }
@@ -87,7 +87,7 @@ pub mod fair_core {
         instructions::whitelist::set_damm_active(ctx, active)
     }
 
-    /// External 出口登记：每枚收款地址一条记录，PDA 由地址派生。
+    /// External exit registration: one record per recipient address, with the PDA derived from the address.
     pub fn allow_exit(ctx: Context<AllowExit>, args: AllowExitArgs) -> Result<()> {
         instructions::whitelist::allow_exit(ctx, args)
     }
@@ -96,9 +96,9 @@ pub mod fair_core {
         instructions::whitelist::set_exit_active(ctx, active)
     }
 
-    // ---------- 分账 ----------
-    /// 从曲线池里把 creator 那 80% 手续费领进 TokenConfig，再分账。
-    /// 没有这一条，曲线期的钱永远躺在池子里——creator 是 TokenConfig PDA，只有本程序签得出。
+    // ---------- fee split ---------- / Withdraw the creator's 80% of curve fees into TokenConfig, then split. Without this the curve-phase money would sit in the pool forever, since the creator is a TokenConfig PDA and only this program can sign for it.
+
+
     pub fn claim_curve_fees(ctx: Context<ClaimCurveFees>) -> Result<()> {
         instructions::fees::claim_curve_fees(ctx)
     }
@@ -111,7 +111,7 @@ pub mod fair_core {
         instructions::fees::split_child_fees(ctx)
     }
 
-    // ---------- 金库 ----------
+    // ---------- vaults ----------
     pub fn harvest_dev_vesting(ctx: Context<HarvestDevVesting>) -> Result<()> {
         instructions::vaults::harvest_dev_vesting(ctx)
     }
@@ -120,7 +120,7 @@ pub mod fair_core {
         instructions::vaults::sweep_ops_vault(ctx)
     }
 
-    // ---------- 分红 ----------
+    // ---------- dividends ----------
     pub fn create_dividend_round(
         ctx: Context<CreateDividendRound>,
         round_id: u64,
@@ -144,12 +144,12 @@ pub mod fair_core {
         instructions::dividend::close_round(ctx, round_id)
     }
 
-    // ---------- 曲线与迁移 ----------
+    // ---------- curve and migration ----------
     pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
         instructions::curve::bind_pool(ctx)
     }
 
-    // ---------- 自拼 AMM 指令 ----------
+    // ---------- hand-rolled AMM instructions ----------
     pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> {
         instructions::exec::burn_buyback(ctx, min_fair_out)
     }

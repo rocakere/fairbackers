@@ -11,8 +11,8 @@ use crate::errors::FairError;
 use crate::state::{AllowedCurve, Config, ExitMode, TokenConfig};
 use crate::utils::{close_account_signed, move_lamports, split_bps};
 
-/// 曲线阶段与迁移后的手续费都落到该币的 TokenConfig 账户本身，
-/// 于是「哪个币的钱」天然不混淆，任何人可无许可触发分账。
+/// Curve-phase and post-migration fees both land in the token's own TokenConfig account, so money never mixes between tokens and anyone can trigger the split without permission.
+
 
 fn claimable(ai: &AccountInfo) -> Result<u64> {
     let rent = Rent::get()?.minimum_balance(ai.data_len());
@@ -32,19 +32,19 @@ pub struct SplitMotherFees<'info> {
     )]
     pub token_config: Account<'info, TokenConfig>,
 
-    /// CHECK: 销毁金库
+    /// CHECK: burn vault
     #[account(mut, address = config.burn_vault @ FairError::VaultMismatch)]
     pub burn_vault: UncheckedAccount<'info>,
 
-    /// CHECK: 分红金库
+    /// CHECK: dividend vault
     #[account(mut, address = config.dividend_vault @ FairError::VaultMismatch)]
     pub dividend_vault: UncheckedAccount<'info>,
 
-    /// CHECK: 加池金库
+    /// CHECK: liquidity vault
     #[account(mut, address = config.liq_vault @ FairError::VaultMismatch)]
     pub liq_vault: UncheckedAccount<'info>,
 
-    /// CHECK: 运营金库
+    /// CHECK: operations vault
     #[account(mut, address = config.ops_vault @ FairError::VaultMismatch)]
     pub ops_vault: UncheckedAccount<'info>,
 }
@@ -99,16 +99,16 @@ pub struct SplitChildFees<'info> {
     )]
     pub token_config: Account<'info, TokenConfig>,
 
-    /// CHECK: 销毁金库（子币 10%）
+    /// CHECK: burn vault (10% for a child token)
     #[account(mut, address = config.burn_vault @ FairError::VaultMismatch)]
     pub burn_vault: UncheckedAccount<'info>,
 
-    /// CHECK: 加池金库（子币 5%）
+    /// CHECK: liquidity vault (5% for a child token)
     #[account(mut, address = config.liq_vault @ FairError::VaultMismatch)]
     pub liq_vault: UncheckedAccount<'info>,
 
-    /// CHECK: 85% 的去处。Creator 模式即创作者本人；MotherLiquidity 模式即加池金库；
-    /// External 模式为 creator 建币时指定的那个外部地址（只做地址比对）。三种情况都由指令内强比对。
+    /// CHECK: destination of the 85%. In Creator mode it is the creator itself; in MotherLiquidity mode the liquidity vault; in External mode the external address the creator chose at launch, compared by address only. All three are hard-compared inside the instruction.
+
     #[account(mut)]
     pub creator_dest: UncheckedAccount<'info>,
 }
@@ -119,12 +119,12 @@ pub fn split_child_fees(ctx: Context<SplitChildFees>) -> Result<()> {
     let tc = &ctx.accounts.token_config;
     let mint = tc.mint;
 
-    // 85% 出口强比对：地址必须是该模式下唯一合法的去处。
+    // Hard comparison of the 85% exit: the address must be the only legal destination for that mode.
     let expected: Pubkey = match tc.exit_mode {
         ExitMode::Creator => tc.creator,
         ExitMode::MotherLiquidity => ctx.accounts.config.liq_vault,
-        // 外部出口：creator 在创建时指定的那个程序账户，由它自己的业务逻辑决定钱怎么用。
-        // 这里只比对地址，不再派生 PDA、也不 CPI 通知 —— 版本0 就是这个口径。
+        // External exit: the program account chosen by the creator at creation time, whose own logic decides how the money is used. Only the address is compared here, with no PDA derivation and no CPI notification, which is exactly the version 0 convention.
+
         ExitMode::External => tc.exit_program,
     };
     require_keys_eq!(
@@ -172,17 +172,17 @@ pub struct ChildFeesSplit {
     pub liquidity: u64,
 }
 
-// ---------------------------------------------------------------- 曲线手续费领取
+// ---------------------------------------------------------------- curve fee claim
 
-/// 把曲线阶段赚到的 80% 手续费从曲线池里领出来，落到该币自己的 `TokenConfig` 账户。
+/// Withdraw the 80% of fees earned during the curve phase from the curve pool into the token's own TokenConfig account.
 ///
-/// 为什么必须由本程序做：曲线程序只认「池的 creator」签名，而我们把 creator 换成了
-/// `TokenConfig` PDA——只有本程序签得出这把签名，keeper 拿不到。少这条指令，曲线期的钱
-/// 就永远躺在池子里，谁也取不走。
+/// Why this program must do it: the curve program only accepts the pool creator's signature, and the creator was replaced with the TokenConfig PDA, for which only this program can sign while a keeper cannot. Without this instruction the curve-phase money would sit in the pool forever with nobody able to take it.
+
+
 ///
-/// 为什么每次都要白建 ATA：曲线程序要求 creator 名下的 base / WSOL 两个 ATA 存在，而领完
-/// 我们会把 WSOL ATA 关掉（解包成 lamports），下一次不重建就会 `AccountNotInitialized`。
-/// 版本0 在同一处踩过一次，这里照抄那道防线。
+/// Why the ATAs are rebuilt every time: the curve program requires the creator's base and WSOL ATAs to exist, and after claiming we close the WSOL ATA by unwrapping it into lamports, so the next claim would fail with AccountNotInitialized without re-creating it. Version 0 was hit by this once and the guard is carried over.
+
+
 #[derive(Accounts)]
 pub struct ClaimCurveFees<'info> {
     #[account(mut)]
@@ -207,35 +207,35 @@ pub struct ClaimCurveFees<'info> {
     )]
     pub allowed_curve: Account<'info, AllowedCurve>,
 
-    /// CHECK: 曲线程序，仅比对白名单
+    /// CHECK: curve program, compared against the whitelist only
     pub dbc_program: UncheckedAccount<'info>,
 
-    /// CHECK: 曲线配置表，仅比对白名单
+    /// CHECK: curve config table, compared against the whitelist only
     pub dbc_config: UncheckedAccount<'info>,
 
-    /// CHECK: 必须是注册时记下的那个池
+    /// CHECK: must be the pool recorded at registration
     #[account(mut)]
     pub dbc_pool: UncheckedAccount<'info>,
 
-    /// CHECK: 曲线程序的池权限 PDA，指令内现场推导核对
+    /// CHECK: the curve program's pool authority PDA, derived and checked inside the instruction
     pub dbc_pool_authority: UncheckedAccount<'info>,
 
-    /// CHECK: 曲线程序的事件权限 PDA，指令内现场推导核对
+    /// CHECK: the curve program's event authority PDA, derived and checked inside the instruction
     pub dbc_event_authority: UncheckedAccount<'info>,
 
-    /// CHECK: 池的 base 金库（曲线程序 PDA，指令内现场推导核对）
+    /// CHECK: the pool's base vault (curve program PDA, derived and checked inside the instruction)
     #[account(mut)]
     pub base_vault: UncheckedAccount<'info>,
 
-    /// CHECK: 池的 quote 金库（同上）
+    /// CHECK: the pool's quote vault (same as above)
     #[account(mut)]
     pub quote_vault: UncheckedAccount<'info>,
 
-    /// CHECK: creator 名下的 base ATA，缺失则本指令顺手建
+    /// CHECK: the creator's base ATA, created in passing if missing
     #[account(mut)]
     pub creator_base_ata: UncheckedAccount<'info>,
 
-    /// CHECK: creator 名下的 WSOL ATA，缺失则建、领完即关
+    /// CHECK: the creator's WSOL ATA, created if missing and closed right after claiming
     #[account(mut)]
     pub creator_wsol_ata: UncheckedAccount<'info>,
 
@@ -251,7 +251,7 @@ pub struct ClaimCurveFees<'info> {
 pub fn claim_curve_fees(ctx: Context<ClaimCurveFees>) -> Result<()> {
     require!(!ctx.accounts.config.paused, FairError::Paused);
 
-    // 老币运营不受白名单开关影响（`active` 只管新注册；全局急停用 `paused`）。
+    // Existing tokens keep operating regardless of the whitelist switch (active only gates new registrations and paused is the global stop).
     let a = &ctx.accounts.allowed_curve;
     require_keys_eq!(
         ctx.accounts.dbc_program.key(),
@@ -282,7 +282,7 @@ pub fn claim_curve_fees(ctx: Context<ClaimCurveFees>) -> Result<()> {
         FairError::CurveOwnerMismatch
     );
 
-    // 曲线程序的内部 PDA 一律现场推导：白名单换程序地址，这里跟着换，不留字面量。
+    // The curve program's internal PDAs are always derived on the spot: when the whitelist switches program address these follow, with no literal left behind.
     let (pool_authority, _) =
         Pubkey::find_program_address(&[DBC_POOL_AUTHORITY_SEED], &a.dbc_program);
     let (event_authority, _) =
@@ -317,10 +317,10 @@ pub fn claim_curve_fees(ctx: Context<ClaimCurveFees>) -> Result<()> {
         FairError::CurveShapeMismatch
     );
 
-    // 池 creator 是谁，creator 侧 ATA 与签名就归谁：
-    //   母币 —— creator = config PDA（建池第 5 步转过去）；
-    //   子币 —— creator = 这枚币自己的 token_config PDA（曲线费只认 creator 签名，
-    //           放到 config 就把所有子币的钱混成一个池，转不出 85% 单币口径）。
+    // The pool creator decides whose ATAs and whose signature are used: for the mother, creator = config PDA, transferred in step 5 of pool creation; for a child, creator = the token's own token_config PDA, since curve fees only accept the creator's signature and putting it under config would pool every child's money together and break the per-token 85% split.
+
+
+
     let tc_info = ctx.accounts.token_config.to_account_info();
     let config_info = ctx.accounts.config.to_account_info();
     let is_mother = ctx.accounts.token_config.is_mother;
@@ -363,9 +363,9 @@ pub fn claim_curve_fees(ctx: Context<ClaimCurveFees>) -> Result<()> {
     };
     let signer: &[&[&[u8]]] = signers_vec.as_slice();
 
-    // ATA 的押金一律"谁建谁付、谁付谁收"：只有本次真的新建了，才把那一笔租金原额退给
-    // 本次 payer；早已存在的 ATA（别人垫过的）不产生任何退款，避免把别人的押金退给调用方。
-    // 之前按固定 165 字节算押金是错的：Token-2022 的 ATA 可能带扩展、长度不同。
+    // ATA deposits follow whoever creates and pays: only when the ATA was really created in this call is that rent refunded in full to this payer, while an ATA that already existed, funded by someone else, produces no refund, so another party's deposit is never handed to the caller. The earlier fixed 165-byte deposit estimate was wrong, since a Token-2022 ATA may carry extensions and have a different length.
+
+
     let mut rent_paid: u64 = 0;
 
     rent_paid = rent_paid.saturating_add(ensure_ata(
@@ -389,13 +389,13 @@ pub fn claim_curve_fees(ctx: Context<ClaimCurveFees>) -> Result<()> {
         signer,
     )?);
 
-    // 押金已在上面花掉，快照取在这里：gross 之后只反映「费 + close 收回的押金」。
+    // The deposit was already spent above, so the snapshot is taken here: gross afterwards reflects only the fee plus the deposit recovered by closing.
     let before = tc_info.lamports();
 
     let mut data = Vec::with_capacity(24);
     data.extend_from_slice(&DBC_CLAIM_CREATOR_TRADING_FEE_DISC);
-    data.extend_from_slice(&0u64.to_le_bytes()); // token 侧不领：费率只收 quote
-    data.extend_from_slice(&u64::MAX.to_le_bytes()); // quote 侧全领
+    data.extend_from_slice(&0u64.to_le_bytes()); // token side claims nothing: the fee is charged in quote only
+    data.extend_from_slice(&u64::MAX.to_le_bytes()); // quote side claims everything
 
     let ix = Instruction {
         program_id: a.dbc_program,
@@ -408,7 +408,7 @@ pub fn claim_curve_fees(ctx: Context<ClaimCurveFees>) -> Result<()> {
             AccountMeta::new(quote_vault, false),
             AccountMeta::new_readonly(mint_key, false),
             AccountMeta::new_readonly(WSOL_MINT, false),
-            AccountMeta::new_readonly(creator_key, true), // creator 本体（母币 config PDA / 子币 token_config PDA）
+            AccountMeta::new_readonly(creator_key, true), // the creator itself (config PDA for the mother, token_config PDA for a child)
             AccountMeta::new_readonly(*ctx.accounts.token_program.key, false),
             AccountMeta::new_readonly(*ctx.accounts.quote_token_program.key, false),
             AccountMeta::new_readonly(event_authority, false),
@@ -436,9 +436,9 @@ pub fn claim_curve_fees(ctx: Context<ClaimCurveFees>) -> Result<()> {
         signer,
     )?;
 
-    // 解包：WSOL ATA 的 owner 是池 creator（母币 config / 子币 token_config），
-    // 关账签名也归它；钱仍落进 token_config，这样「哪个币的钱」不变，
-    // 分账指令照旧只读 token_config 余额。
+    // Unwrap: the WSOL ATA is owned by the pool creator (config for the mother, token_config for a child) and the closing signature belongs to it as well; the money still lands in token_config, so which token the money belongs to does not change and the split instruction keeps reading only the token_config balance.
+
+
     close_account_signed(
         &ctx.accounts.quote_token_program.to_account_info(),
         &ctx.accounts.creator_wsol_ata.to_account_info(),
@@ -447,8 +447,8 @@ pub fn claim_curve_fees(ctx: Context<ClaimCurveFees>) -> Result<()> {
         signer,
     )?;
 
-    // gross 里含本次新建 ATA 的押金往返；只把「本次真花掉的租金」退给调用方，
-    // token_config 只剩真费。没有新建就没有退款。
+    // gross includes the deposit round-trip for an ATA created in this call; only the rent actually spent here is refunded to the caller, leaving token_config with just the real fee. No new ATA means no refund.
+
     let gross = tc_info.lamports().saturating_sub(before);
     let refund = rent_paid.min(gross);
     if refund > 0 {
@@ -464,8 +464,8 @@ pub fn claim_curve_fees(ctx: Context<ClaimCurveFees>) -> Result<()> {
     Ok(())
 }
 
-/// ATA 不存在就补建，返回本次实际付掉的租金（已存在则返回 0）。
-/// 上一个领取动作会把 WSOL ATA 关掉，所以这不是一次性动作。
+/// Create the ATA if missing and return the rent actually paid in this call, or 0 if it already existed. The previous claim closes the WSOL ATA, so this is not a one-off action.
+
 pub(crate) fn ensure_ata<'info>(
     ata_program: &AccountInfo<'info>,
     ata: &AccountInfo<'info>,
@@ -491,7 +491,7 @@ pub(crate) fn ensure_ata<'info>(
         },
         signer,
     ))?;
-    // 建完之后账户余额就是这笔 ATA 的真实租金，不用按写死的长度去猜。
+    // After creation the account balance is exactly this ATA's real rent, with no need to guess from a hardcoded length.
     Ok(ata.lamports())
 }
 
