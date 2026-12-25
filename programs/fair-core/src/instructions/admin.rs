@@ -9,7 +9,7 @@ pub struct InitConfigArgs {
     pub dev_beneficiary: Pubkey,
     pub ops_owner: Pubkey,
     pub dividend_authority: Pubkey,
-    /// 回购执行人（keeper 热钥）。与 ops_owner（运营金库收款的多签）是两个角色。
+    /// Buyback operator, the keeper hot key. A different role from ops_owner, the multisig that receives into the operations vault.
     pub ops: Pubkey,
 }
 
@@ -18,12 +18,12 @@ pub struct InitializeConfig<'info> {
     #[account(mut)]
     pub admin: Signer<'info>,
 
-    /// CHECK: 当前程序本体，用来定位 ProgramData；地址在指令内与 crate::ID 强比对
+    /// CHECK: the current program itself, used to locate ProgramData; the address is hard-compared with crate::ID inside the instruction
     #[account(constraint = program.key() == crate::ID @ FairError::Unauthorized)]
     pub program: UncheckedAccount<'info>,
 
-    /// CHECK: 当前程序的 ProgramData，必须由 BPF Loader Upgradeable 持有；
-    /// 其 upgrade_authority 必须等于本次 admin，否则初始化被拒（防抢跑）。
+    /// CHECK: the current program's ProgramData, which must be owned by BPF Loader Upgradeable, and its upgrade_authority must equal this admin, otherwise initialization is rejected to prevent front-running.
+
     #[account(
         constraint = program_data.owner == &anchor_lang::solana_program::bpf_loader_upgradeable::ID @ FairError::Unauthorized
     )]
@@ -38,23 +38,23 @@ pub struct InitializeConfig<'info> {
     )]
     pub config: Account<'info, Config>,
 
-    /// CHECK: 系统账户，仅作 SOL 收款地址
+    /// CHECK: a system account, used only as a SOL recipient
     #[account(seeds = [BURN_VAULT_SEED], bump)]
     pub burn_vault: UncheckedAccount<'info>,
 
-    /// CHECK: 系统账户，仅作 SOL 收款地址
+    /// CHECK: a system account, used only as a SOL recipient
     #[account(seeds = [DIVIDEND_VAULT_SEED], bump)]
     pub dividend_vault: UncheckedAccount<'info>,
 
-    /// CHECK: 系统账户，仅作 SOL 收款地址
+    /// CHECK: a system account, used only as a SOL recipient
     #[account(seeds = [LIQ_VAULT_SEED], bump)]
     pub liq_vault: UncheckedAccount<'info>,
 
-    /// CHECK: 系统账户，仅作 SOL 收款地址
+    /// CHECK: a system account, used only as a SOL recipient
     #[account(seeds = [OPS_VAULT_SEED], bump)]
     pub ops_vault: UncheckedAccount<'info>,
 
-    /// CHECK: 5% 预留的落点，PDA 派生；只登记地址，账户本身由曲线程序写入时使用
+    /// CHECK: destination of the 5% reserve, a derived PDA; only the address is registered and the account itself is used when the curve program writes to it
     #[account(seeds = [DEV_VAULT_SEED], bump)]
     pub dev_vault: UncheckedAccount<'info>,
 
@@ -62,11 +62,11 @@ pub struct InitializeConfig<'info> {
 }
 
 pub fn initialize_config(ctx: Context<InitializeConfig>, args: InitConfigArgs) -> Result<()> {
-    // 抢跑护栏（版本 0 有、版本 1 曾漏）：初始化者必须是当前程序的升级权限持有人。
-    // 不看调用者声明，直接从链上账户读：
-    //   1) program 账户里记录 programdata_address，必须等于传进来的 program_data；
-    //   2) program_data 里的 upgrade_authority 必须等于本次 admin。
-    // 任何一条不满足都直接拒绝，部署后到初始化之间的窗口无法被人抢先占 admin。
+    // Front-running guard, present in version 0 and missing for a while in version 1: the initializer must be the current program's upgrade authority. It is read from chain rather than from the caller's declaration: the program account's programdata_address must equal the passed program_data, and program_data's upgrade_authority must equal this admin. Any failure rejects, so the window between deployment and initialization cannot be seized to take admin.
+
+
+
+
     {
         let data = ctx.accounts.program.try_borrow_data()?;
         require!(data.len() >= 36, FairError::Unauthorized);
@@ -85,7 +85,7 @@ pub fn initialize_config(ctx: Context<InitializeConfig>, args: InitConfigArgs) -
         let tag = u32::from_le_bytes(data[0..4].try_into().unwrap());
         require!(tag == 3, FairError::Unauthorized); // ProgramData
         let has_auth = data[12];
-        require!(has_auth == 1, FairError::Unauthorized); // 权限已放弃则不许初始化
+        require!(has_auth == 1, FairError::Unauthorized); // initialization is refused once the authority has been renounced
         let auth = Pubkey::new_from_array(data[13..45].try_into().unwrap());
         require_keys_eq!(auth, ctx.accounts.admin.key(), FairError::Unauthorized);
     }
@@ -111,13 +111,13 @@ pub fn initialize_config(ctx: Context<InitializeConfig>, args: InitConfigArgs) -
     config.liq_vault = ctx.accounts.liq_vault.key();
     config.ops_vault = ctx.accounts.ops_vault.key();
 
-    // 5% 的落点从第一天就固定：曲线程序建表时把 leftover_receiver 指到这个 PDA，
-    // 提leftover 时代币落到它的 ATA。地址由本程序派生，不写死任何字面量。
+    // The 5% destination is fixed from day one: the curve program's table points leftover_receiver at this PDA and the tokens land in its ATA when the leftover is withdrawn. The address is derived by this program with no literal hardcoded.
+
     config.dev_vault = ctx.accounts.dev_vault.key();
 
     config.mother_created_at = 0;
     config.token_count = 0;
-    // 分红账本从零起：没有任何一轮承诺过钱。
+    // The dividend ledger starts at zero: no round has ever committed money.
     config.dividend_outstanding = 0;
     config.paused = false;
     config.bump = ctx.bumps.config;
@@ -161,7 +161,7 @@ pub fn accept_admin(ctx: Context<AcceptAdmin>) -> Result<()> {
     let current = config.pending_admin;
     config.admin = current;
     config.pending_admin = Pubkey::default();
-    // 两步交接的每一步都留痕：链下只看 `config.admin` 的变化，分不清是正常交接还是被抢跑。
+    // Every step of the two-step handover leaves a trace; off-chain observers watching only config.admin cannot tell a normal handover from a front-run.
     emit!(AdminAccepted { previous, current });
     Ok(())
 }
@@ -187,8 +187,8 @@ pub fn set_ops_owner(ctx: Context<AdminOnly>, new_owner: Pubkey) -> Result<()> {
 
 pub fn set_paused(ctx: Context<AdminOnly>, paused: bool) -> Result<()> {
     ctx.accounts.config.paused = paused;
-    // 暂停/恢复是最需要被外部立刻看见的一条：官网 /api/status 与 keeper 都靠它，
-    // 只改链上状态不发事件，链下要等下一次轮询才知道。
+    // Pause and resume most needs to be visible immediately: the website's /api/status and the keeper both rely on it, and changing state without an event leaves them waiting for the next poll.
+
     emit!(PausedSet {
         paused,
         admin: ctx.accounts.config.admin,
@@ -196,9 +196,9 @@ pub fn set_paused(ctx: Context<AdminOnly>, paused: bool) -> Result<()> {
     Ok(())
 }
 
-/// 轮换回购执行人。回购是唯一一条「按自己的时机花金库钱」的路径，
-/// 热钥丢了不会伤到任何人的本金（钱只能买母币销毁、转不走），但停摆会耽误销毁节奏，
-/// 所以留一个 admin 两步之外的即时换人权，与 `set_ops_owner` 同级。
+/// Rotate the buyback operator. Buyback is the only path that spends vault money on its own timing; losing the hot key cannot hurt anyone's principal, since the money can only buy and burn the mother token and cannot be moved out, but a stall delays the burn schedule, so an immediate admin rotation sits beside set_ops_owner outside the two-step flow.
+
+
 pub fn set_ops(ctx: Context<AdminOnly>, new_ops: Pubkey) -> Result<()> {
     require!(new_ops != Pubkey::default(), FairError::InvalidParameter);
     let previous = ctx.accounts.config.ops;

@@ -6,9 +6,9 @@ use crate::errors::FairError;
 use crate::state::{AllowedCurve, AllowedDamm, Config, TokenConfig};
 use crate::utils::{pubkey_at, u128_at, u64_at, verify_damm_config_guarded, verify_damm_pool};
 
-/// 曲线池形状校验：注册与迁移两处共用同一套判定，避免「注册时按一种算法、运行时按另一种」。
-/// 偏移全部来自白名单那一行，且 `allow_curve` 已强制每一项非零 —— 没有「这一项不校验」的开关。
-/// 母币与子币目前同一口径（建池时池内都是 10 亿），`_is_mother` 保留给将来按母子分叉。
+/// Curve pool shape check shared by registration and migration, so nothing is validated one way at registration and another at runtime. Every offset comes from the whitelist row and allow_curve forces each to be non-zero, so there is no skip-this-check switch. Mother and child currently share the shape, since both pools hold 1,000,000,000 at creation; _is_mother is kept for a future fork.
+
+
 pub fn verify_curve_pool(
     a: &AllowedCurve,
     dbc_config_key: &Pubkey,
@@ -18,18 +18,18 @@ pub fn verify_curve_pool(
     mint: &Pubkey,
     _is_mother: bool,
 ) -> Result<()> {
-    // 经济参数不在这里复比。这一行由 `allow_curve` 建出来的那一刻已经把常量写进表、
-    // 并当场读目标配置表的真实费率对过；而 AllowedCurve 的 PDA 只有本程序能写，
-    // 运行期再拿常量跟常量比一次，只是自我循环。
+    // Economic parameters are not re-compared here. allow_curve already wrote the constants into the row at creation and compared them against the real fee in the target config, and since only this program can write the AllowedCurve PDA, comparing constants with constants again at runtime would just be circular.
 
-    // 1. 池子必须挂在这张表下，而不是随便挂在别的 config 上。
+
+
+    // 1. The pool must hang under this table rather than some other config.
     require_keys_eq!(
         pubkey_at(pool_data, a.pool_config_off as usize)?,
         *dbc_config_key,
         FairError::DbcConfigMismatch
     );
 
-    // 2. 池子的 base mint 必须就是这枚币。
+    // 2. The pool's base mint must be this token.
     require!(a.pool_base_mint_off >= 8, FairError::InvalidParameter);
     require_keys_eq!(
         pubkey_at(pool_data, a.pool_base_mint_off as usize)?,
@@ -37,10 +37,10 @@ pub fn verify_curve_pool(
         FairError::CurveShapeMismatch
     );
 
-    // 3. 池子地址必须由 (seed, config, 两个 mint 按序) 派生——地址自己会说话。
-    //    DBC 建池不排序，链上恒为 [seed, config, baseMint, WSOL]；但白名单里的 sort_desc
-    //    是"表"级字段，而 base mint 每个币都不同，所以两种顺序都试，命中任一即通过。
-    //    sort_desc 保留只为 ABI 兼容，不再决定成败。
+    // 3. The pool address must derive from (seed, config, the two mints in order), since the address speaks for itself. DBC builds pools without sorting, so on-chain the order is always [seed, config, baseMint, WSOL]; sort_desc is a table-level field while the base mint differs per token, so both orders are tried and either match passes. sort_desc is kept only for ABI compatibility and no longer decides the outcome.
+
+
+
     let wsol = WSOL_MINT;
     let seed_prefix = &a.pool_seed[..a.pool_seed_len as usize];
     let derive = |first: &Pubkey, second: &Pubkey| {
@@ -58,7 +58,7 @@ pub fn verify_curve_pool(
     let ordered = derive(mint, &wsol) == *pool_key || derive(&wsol, mint) == *pool_key;
     require!(ordered, FairError::CurveShapeMismatch);
 
-    // 4. 表的口径：迁移门槛 400 SOL、总量 10 亿。两项都必校验（偏移已强制非零）。
+    // 4. Table conventions: migration threshold 400 SOL and total supply 1,000,000,000, both mandatory since the offsets are forced non-zero.
     require_eq!(
         u64_at(cfg_data, a.cfg_threshold_off as usize)?,
         MIGRATION_QUOTE_THRESHOLD,
@@ -70,29 +70,29 @@ pub fn verify_curve_pool(
         FairError::CurveShapeMismatch
     );
 
-    // 5. 建池那一刻，池子手里必须是整整 10 亿。
-    //    曲线程序把表里的 preMigrationTokenSupply（1e15）一次性铸进 base vault，并全额计入
-    //    base_reserve；5%（母币）此刻也躺在里面，只是曲线数学上走不到它（曲线只卖 6.5 亿）。
-    //    到迁移才分家：3 亿进 DAMM 永久锁，5000 万留作 leftover 由 withdraw_leftover 提走。
-    //    这里只校验上界（`> 0 && <= 总量`）：池地址本身已是 PDA 派生的硬锚（上面第 3 步），
-    //    严格相等反而会制造一个致命窗口 —— 建池、转 creator、注册是三笔交易，
-    //    中间被任何人插一笔买入，这个池子就永远注册不了、发射彻底卡死。
+    // 5. At creation the pool must hold the full 1,000,000,000. The curve program mints preMigrationTokenSupply (1e15) into the base vault and counts all of it in base_reserve, and the 5% mother reserve sits there too, unreachable by the curve mathematics because the curve only sells 650,000,000. The split happens at migration: 300,000,000 go into DAMM permanent lock and 50,000,000 stay as leftover for withdraw_leftover. Only an upper bound is checked here, greater than zero and at most the total supply, because the pool address is already a hard PDA anchor from step 3 and a strict equality would open a fatal window: pool creation, creator transfer and registration are three separate transactions, so any buy inserted in between would make the pool permanently unregisterable and stall the launch.
+
+
+
+
+
+
     {
         let base_reserve = u64_at(pool_data, a.pool_base_reserve_off as usize)?;
         require!(
             base_reserve > 0 && base_reserve <= TOKEN_TOTAL_SUPPLY,
             FairError::CurveShapeMismatch
         );
-        // 不对「池子已经卖过多少」设门槛：注册与建池是两笔交易，任何门槛都会让
-        // 「晚一步注册」的币直接作废，而抢跑本来也拦不住（池子公开可买）。
-        // 地址锚 + 形状校验已足够证明「这就是 DBC 从这张表为本币建的那个池」。
+        // No threshold on how much the pool has already sold: registration and creation are separate transactions, so any threshold would void tokens registered one step late, and front-running cannot be stopped anyway because the pool is publicly buyable. The address anchor plus the shape check already prove this is the pool DBC built for this token from this table.
+
+
     }
 
     Ok(())
 }
 
-/// 从 SPL / Token-2022 账户原始数据里读 (mint, 持币人)。
-/// 布局：0..32 mint、32..64 owner、64..72 amount。
+/// Read (mint, holder) from raw SPL or Token-2022 account data: mint at 0..32, owner at 32..64, amount at 64..72.
+
 fn token_account_mint_holder(acc: &UncheckedAccount) -> Result<(Pubkey, Pubkey)> {
     let data = acc.try_borrow_data()?;
     require!(data.len() >= WSOL_ACCOUNT_LEN, FairError::CurveShapeMismatch);
@@ -103,7 +103,7 @@ fn token_account_mint_holder(acc: &UncheckedAccount) -> Result<(Pubkey, Pubkey)>
     Ok((Pubkey::new_from_array(mint), Pubkey::new_from_array(holder)))
 }
 
-/// 迁移完成后绑定 DAMM 池与永久锁定的 position，并给母币的释放时钟起跑。
+/// After migration, bind the DAMM pool and the permanently locked position, and start the mother token's vesting clock.
 #[derive(Accounts)]
 pub struct BindPool<'info> {
     #[account(mut, seeds = [CONFIG_SEED], bump = config.bump)]
@@ -128,32 +128,32 @@ pub struct BindPool<'info> {
     )]
     pub allowed_damm: Account<'info, AllowedDamm>,
 
-    /// 首次绑池的执行人：必须是 `config.ops`。
+    /// Operator for the first bind: must be config.ops.
     ///
-    /// 绑池这一步本质上是「选仓」：`TokenConfig.pool` 一旦写入就被 `PoolAlreadyBound` 封死，
-    /// 选错不可恢复，而 cp-amm 允许任何人在同一个池上开自己的 position。
-    /// 2026-12-13 本地实测：攻击者自建仓 → 永久锁定 1 份流动性 → 调 bind_pool，
-    /// 协议把攻击者的仓记成了自己的迁移仓。所以这一步不能由任何人触发。
+    /// Binding is effectively choosing the position: once TokenConfig.pool is written it is sealed by PoolAlreadyBound, a wrong choice is unrecoverable, and cp-amm lets anyone open their own position on the same pool. Measured locally on 2026-12-13: an attacker opened a position, locked one unit of liquidity permanently, then called bind_pool and the protocol recorded the attacker's position as its own migration position. So this step cannot be open to just anyone.
+
+
+
     ///
-    /// 注意：这不是「链上证明该仓由本次迁移创建」。真正的证明需要迁移指令内省，
-    /// 超出单补丁范围；本轮用「ops 授权的首次绑定」收敛，残余风险是 ops 私钥失陷。
+    /// Note that this is not an on-chain proof that the position was created by this migration; a real proof needs introspection inside the migration instruction, which is outside a single-patch scope. This round closes the gap with an ops-authorized first bind, and the residual risk is compromise of the ops key.
+
     pub operator: Signer<'info>,
 
-    /// CHECK: 外部 AMM 程序
+    /// CHECK: external AMM program
     pub damm_program: UncheckedAccount<'info>,
 
-    /// CHECK: 池
+    /// CHECK: pool
     pub pool: UncheckedAccount<'info>,
 
-    /// CHECK: 永久锁定的 position
+    /// CHECK: permanently locked position
     pub position: UncheckedAccount<'info>,
 
     pub position_nft: InterfaceAccount<'info, Mint>,
 
 
-    /// CHECK: 池金库 a。mint / 持币人由本程序手工解析，不依赖 Anchor 对 token 程序的推断。
+    /// CHECK: pool vault a. Mint and holder are parsed by hand here rather than relying on Anchor's token program inference.
     pub vault_a: UncheckedAccount<'info>,
-    /// CHECK: 池金库 b（同上）
+    /// CHECK: pool vault b (same as above)
     pub vault_b: UncheckedAccount<'info>,
 
     pub token_a_program: Interface<'info, TokenInterface>,
@@ -162,8 +162,8 @@ pub struct BindPool<'info> {
 
 pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
     require!(!ctx.accounts.config.paused, FairError::Paused);
-    // 选仓权限：必须是 config.ops。除 ops 之外的任何地址（含 admin）都不行 ——
-    // admin 管升级与升级权，ops 管资金动作，两者不混。
+    // Position selection authority: must be config.ops. No other address, admin included, may do it; admin handles upgrades and upgrade authority while ops handles fund movements, and the two never mix.
+
     require_keys_eq!(
         ctx.accounts.operator.key(),
         ctx.accounts.config.ops,
@@ -187,45 +187,45 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
         FairError::CurveOwnerMismatch
     );
 
-    // 池子的两侧必须正好是「本币 / WSOL」，且 vault 归属与 mint 对得上。
-    // 这里手工解析 token 账户的 mint / 持币人：不依赖 Anchor 对「用哪个 token 程序」的推断
-    // （DAMM 池一个 vault 是 Token-2022、一个是 SPL Token，靠 InterfaceAccount 校验会误判）。
+    // The two sides of the pool must be exactly this token and WSOL, with vault holder and mint matching. Token accounts are parsed by hand because Anchor's inference of which token program to use would misjudge a DAMM pool, where one vault is Token-2022 and the other SPL Token.
+
+
     let mint_key = ctx.accounts.mint.key();
     let (mint_a, holder_a) = token_account_mint_holder(&ctx.accounts.vault_a)?;
     let (mint_b, holder_b) = token_account_mint_holder(&ctx.accounts.vault_b)?;
-    // 只认一个朝向：vault_a 必须是本币、vault_b 必须是 WSOL（与下面池账户数据的断言同一口径）。
+    // Only one orientation is accepted: vault_a must be this token and vault_b must be WSOL, matching the assertion on the pool account data below.
     require!(
         mint_a == mint_key && mint_b == WSOL_MINT,
         FairError::CurveShapeMismatch
     );
-    // 金库的持有者分两种：
-    //   DBC 曲线池 —— 金库由池账户本身持有；
-    //   DAMM v2 池 —— 金库由该程序的 pool_authority PDA 持有（池不持有）。
-    // 两者都必须是本币/WSOL 的那一对，且两个金库归属一致。
+    // Vault holders come in two shapes: for a DBC curve pool the pool account itself holds them, and for a DAMM v2 pool the program's pool_authority PDA holds them, not the pool. Either way they must be the token and WSOL pair with consistent ownership.
+
+
+
     let (damm_authority, _) =
         Pubkey::find_program_address(&[DAMM_POOL_AUTHORITY_SEED], &a.program);
     let pool_key = ctx.accounts.pool.key();
     let by_pool = holder_a == pool_key && holder_b == pool_key;
     let by_damm = holder_a == damm_authority && holder_b == damm_authority;
     require!(by_pool || by_damm, FairError::CurveShapeMismatch);
-    // 账户本身必须归 token 程序所有。只读 data 前 72 字节而不校验 owner，
-    // 一个自己造的账户（data 里填上本币 / WSOL）就能把前面的 mint 与 pair 检查全部骗过去。
+    // The account itself must be owned by a token program. Reading the first 72 bytes without checking owner would let a hand-made account carrying this token and WSOL in its data pass every earlier mint and pair check.
+
     let token_like = |k: &Pubkey| *k == anchor_spl::token::ID || *k == anchor_spl::token_2022::ID;
     require!(
         token_like(ctx.accounts.vault_a.owner) && token_like(ctx.accounts.vault_b.owner),
         FairError::CurveShapeMismatch
     );
 
-    // position NFT 必须是 0 位小数、总量 1，且这把 NFT 由池子持有才叫永久锁。
+    // The position NFT must have 0 decimals and a supply of 1, and the pool must hold it for the lock to be permanent.
     require!(ctx.accounts.position_nft.decimals == 0, FairError::InvalidParameter);
     require!(
         ctx.accounts.position_nft.supply == 1,
         FairError::InvalidParameter
     );
 
-    // ---- 加固一：position 由 NFT 唯一确定，且它内部写的池就是传入的池 ----
-    // 只锚 PDA 还不够：cp-amm 允许任何人给任意池开 position 自收手续费，
-    // 「这个仓是我们的」要靠 position 里记的 pool 字段来证明。
+    // Hardening 1: the position is uniquely determined by the NFT, and the pool recorded inside it must be the pool passed in. Anchoring the PDA alone is not enough, because cp-amm lets anyone open a position on any pool and collect its fees, so this position being ours has to be proven by the pool field inside it.
+
+
     let (expected_position, _) = Pubkey::find_program_address(
         &[DAMM_POSITION_SEED, ctx.accounts.position_nft.key().as_ref()],
         &a.program,
@@ -242,28 +242,28 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
             ctx.accounts.pool.key(),
             FairError::InvalidPosition
         );
-        // 仓里那一笔永久锁定量必须真的 > 0。只认「池和 NFT 对得上」不够：
-        // 一个空仓（permanent_locked_liquidity = 0）也能通过地址校验，绑上去之后
-        // `add_liquidity_vault` 注进来的流动性立刻能被 creator 撤走，"永久锁"就成了一句空话。
+        // The permanently locked amount inside the position must really be greater than zero. Matching pool and NFT is not enough: an empty position with permanent_locked_liquidity = 0 also passes the address checks, and after binding the liquidity that add_liquidity_vault contributes could be withdrawn by the creator, leaving the permanent lock as an empty phrase.
+
+
         require!(
             u128_at(&data, a.position_locked_liq_off as usize)? > 0,
             FairError::InvalidPosition
         );
     }
 
-    // ---- 加固二：这枚 NFT 必须在本协议自己的 PDA 名下 ----
-    // DBC 迁移时把 position NFT 打给了「池 creator」，落点是它自己建的那个普通代币账户，
-    // 不是 (creator, nft) 的 ATA —— 而那个账户的 authority 就是 PDA，链下没人签得动，
-    // 所以「先转进 ATA、再绑」在客户端根本做不到（2026-12-09 本地实测：Transfer owner does not match）。
-    // 改为核 data 三项：mint = position_nft、owner = 本币的期望 PDA、amount = 1，且账户归 token 程序。
-    // 期望 owner 按母子分叉，和建池时 creator 归谁完全一致（fees.rs 里同一口径）：
-    //   母币 —— 曲线池 creator 是 config PDA，NFT 落在 config 名下；
-    //   子币 —— creator 是这个币自己的 token_config PDA（曲线费只认 creator 签名，
-    //           全放 config 就把所有子币的钱混成一个池，转不出 85% 单币口径），NFT 落在 token_config 名下。
-    // 两个落点都是本程序的 PDA、链下无人能签：NFT 一旦进去就再也拿不出来，谁把自己的仓绑上来，
-    // 仓就归协议，他自己再也领不到那仓上的手续费 ——「加池的钱被 creator 提走」这条断掉。
-    // 跨币串用也不行：子币只能认自己的 token_config，拿别的币的仓会被下面的 owner 比对拒掉。
-    // remaining[0] = 这枚 NFT 的持币账户，remaining[1] = curve_pool。
+    // Hardening 2: the NFT must sit under this protocol's own PDA. At migration DBC pays the position NFT to the pool creator's ordinary token account rather than to the (creator, nft) ATA, and that account's authority is the PDA, which nobody off-chain can sign for, so transfer-then-bind is impossible from a client (measured locally on 2026-12-09: Transfer owner does not match). Instead three data fields are checked: mint = position_nft, owner = the expected PDA for this token, amount = 1, and the account is owned by a token program. The expected owner branches exactly as the creator does at pool creation, the same convention as fees.rs: config for the mother, the token's own token_config for a child, since putting every child under config would pool all their money and break the per-token 85% split. Both targets are this program's PDAs that nobody off-chain can sign for, so an NFT that lands there can never come out, and whoever binds their own position hands it to the protocol and can no longer collect its fees, which cuts the path where add-liquidity money is withdrawn by the creator. Cross-token reuse fails too: a child only accepts its own token_config and another token's position is rejected by the owner comparison. remaining[0] is the NFT holding account and remaining[1] is curve_pool.
+
+
+
+
+
+
+
+
+
+
+
+
     {
         let holder = ctx
             .remaining_accounts
@@ -284,25 +284,25 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
         require_eq!(u64_at(&data, 64)?, 1, FairError::InvalidPosition);
     }
 
-    // ---- 加固三：池必须是 DBC 从这条曲线迁移出来的那一个 ----
-    // 只要求「owner 是 DAMM、vault 是本币/WSOL」是可以被绕的：任何人拿真币自建一个 DAMM 池，
-    // 把币绑过去，之后 `add_liquidity_vault` 每轮 5 SOL 就自动注进别人的池。
-    // 迁移目标由 [b"pool", 迁移配置, 本币, WSOL] 唯一确定。
+    // Hardening 3: the pool must be the one DBC migrated out of this curve. Requiring only that the owner is DAMM and the vaults hold this token and WSOL can be bypassed: anyone can build a real DAMM pool for the token, bind to it, and every 5 SOL from add_liquidity_vault would flow into that pool. The migration target is uniquely determined by the PDA of [b-pool, migration config, this token, WSOL].
+
+
+
     //
-    // 注意：**不能用 pool.creator 当防抢先的证明**。cp-amm 的 initializePool 里 creator
-    // 是非 signer 字段，调用方想填谁就填谁（第三轮复核 2026-12-10 指出，旧注释这里写错了）。
-    // 真正的保证是这四条叠加：
-    //   1) 池地址必须等于上面那个 PDA 派生值 —— 任何人无法在别的地址上造出「同名池」；
-    //   2) position NFT 的 owner 必须是本币自己的保管人（config / token_config）；
-    //   3) position 的 permanent_locked_liquidity 必须 > 0（空仓可被 creator 随时撤走）；
-    //   4) 调用者必须是 config.ops（选仓权收口，2026-12-13 P0-2 修复）。
-    // 第 3 条**不是**「等于池上登记的永久锁量」：池总永久锁量是各仓累加值，
-    // 任何人在同一池上锁一笔粉尘就能让等式永久不成立，反而变成低成本拒绑。
-    // 因此不引入池总锁量登记，也就不需要在 AllowedDamm 里加偏移。
-    // 抢先初始化一个 **PDA 地址** 上的池是做不到的：那个地址只能由 cp-amm 自己签出来。
+    // Note: pool.creator must not be used as anti-front-running proof. In cp-amm's initializePool the creator is a non-signer field that the caller can fill with any value (pointed out in the 2026-12-10 review; the old comment here was wrong). The real guarantee is four checks together: the pool address must equal the PDA derived above, so nobody can build a same-name pool at another address; the position NFT owner must be this token's own custodian (config or token_config); the position's permanent_locked_liquidity must be greater than zero, since an empty position can be withdrawn by the creator at any time; and the caller must be config.ops, where position selection was closed in the 2026-12-13 P0-2 fix. The third check is not equality with the pool's total permanent lock, because that total accumulates across positions and anyone locking dust on the same pool would break the equality forever, turning it into a cheap way to block binding. That is also why no total-lock field is registered and no offset was added to AllowedDamm. Front-running initialization of a pool at a PDA address is impossible, since only cp-amm itself can sign that address into existence.
+
+
+
+
+
+
+
+
+
+
     {
-        // DBC 程序地址不写死：curve_pool 的 owner 就是它（建币时已按白名单校验过），
-        // 再由它现场推导 pool_authority。
+        // The DBC program address is not hardcoded: it is the owner of curve_pool, already validated against the whitelist at launch, and pool_authority is derived from it on the spot.
+
         let curve_pool = ctx
             .remaining_accounts
             .get(1)
@@ -316,17 +316,17 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
         let (dbc_authority, _) =
             Pubkey::find_program_address(&[DBC_POOL_AUTHORITY_SEED], &dbc_program);
 
-        // 池子的两个 mint 只认一个方向：token_a = 本币、token_b = WSOL。
-        // 本地链上实测母池 7hApgAoogPVuPhUFGKdVU8yTYsMrnzMoTeH1Cyd84hrc 正是这个朝向，
-        // 而 `burn_buyback` / `add_liquidity_vault` 的 swap 里 mint_a / mint_b 是写死的
-        // （a = 本币、b = WSOL）。原来两种顺序都放行，等于给「能绑上、绑上之后三条指令全废」
-        // 留了一条分支 —— 收紧成单向，坏分支从源头消失。
+        // The pool's two mints are accepted in one direction only: token_a is this token and token_b is WSOL. The mother pool 7hApgAoogPVuPhUFGKdVU8yTYsMrnzMoTeH1Cyd84hrc measured on the local chain has exactly this orientation, and the swaps in burn_buyback and add_liquidity_vault hardcode mint_a as the token and mint_b as WSOL. Allowing both orders earlier left a branch where binding succeeded and all three instructions then failed, so the check is one-way now and the bad branch is gone at the source.
+
+
+
+
         let pool_key = ctx.accounts.pool.key();
         let pool_owner = *ctx.accounts.pool.owner;
         let data = ctx.accounts.pool.try_borrow_data()?;
-        // 规则与 claim_pool_fee / burn_buyback / add_liquidity_vault 共用同一个函数：
-        // 传进来的这条白名单记录是哪张 config，池就必须是那张 config 派生出来的；
-        // 顺带校验 owner、判别子、长度、布局版本与迁移后的 0.5% 费率。
+        // The rule is shared with claim_pool_fee, burn_buyback and add_liquidity_vault: whichever whitelist record is passed in, the pool must derive from that record's config, and owner, discriminator, length, layout version and the post-migration 0.5% fee are checked along the way.
+
+
         verify_damm_pool(a, &pool_owner, &mint_key, &pool_key, &data)?;
 
         let token_a = pubkey_at(&data, a.pool_token_a_mint_off as usize)?;
@@ -335,9 +335,9 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
             token_a == mint_key && token_b == WSOL_MINT,
             FairError::CurveShapeMismatch
         );
-        // 传入的两个金库必须是池里登记的那两个，不是「mint 对得上的任意代币账户」。
-        // 后面 `claim_pool_fee` / `add_liquidity_vault` 都靠这两个地址做 CPI 目标，
-        // 绑错一次，钱就会转进别人准备好的同名 mint 账户。
+        // The two vaults passed in must be the ones recorded in the pool, not any token accounts whose mints happen to match. claim_pool_fee and add_liquidity_vault later use these addresses as CPI targets, so one wrong binding sends money into an account someone prepared with the same mint.
+
+
         require_keys_eq!(
             ctx.accounts.vault_a.key(),
             pubkey_at(&data, a.pool_token_a_vault_off as usize)?,
@@ -358,11 +358,11 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
             FairError::CurveShapeMismatch
         );
 
-        // ---- 加固四：迁移用的 cp-amm 配置必须是「白名单登记 ∩ 受控 ∩ 归 DBC」 ----
-        // remaining[2] = cp-amm Config（池配置）。只要求「受控」（authority 非默认）
-        // 挡不住第三方用自己的受控 config 抢建池；必须同时是 allow_damm 登记的那一张
-        // （config.key 等值），且它的 pool_creator_authority 就是本池 DBC 程序的
-        // pool_authority（现场 PDA 推导比对），才算「这池只能由 DBC 迁移产生」。
+        // Hardening 4: the cp-amm config used for migration must be whitelisted, controlled and owned by DBC. remaining[2] is the cp-amm Config. Requiring only that it is controlled (non-default authority) does not stop a third party from front-running with their own controlled config; it must also be the one registered by allow_damm (equal config.key) and its pool_creator_authority must be this pool's DBC program pool_authority, derived on the spot, for the pool to be provably produced only by DBC migration.
+
+
+
+
         let damm_config = ctx
             .remaining_accounts
             .get(2)
@@ -387,8 +387,8 @@ pub fn bind_pool(ctx: Context<BindPool>) -> Result<()> {
     tc.position_nft = ctx.accounts.position_nft.key();
     tc.migrated = true;
 
-    // 母币 5% 的释放时钟从这一刻起跑：迁移完成，leftover 即将/已经提进 dev_vault。
-    // 放在注册时起跑会让悬崖提前走完，等于把锁仓缩水。
+    // The mother token's 5% vesting clock starts here, once migration is complete and the leftover is being or has been withdrawn into dev_vault. Starting it at registration would let the cliff run out early and shrink the lock.
+
     if is_mother {
         ctx.accounts.config.mother_created_at = Clock::get()?.unix_timestamp;
     }

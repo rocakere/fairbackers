@@ -1,5 +1,5 @@
-//! 自拼的 AMM 指令。判别子与账户顺序全部对齐外部程序本身，
-//! 程序里不出现任何外部地址：目标程序一律从白名单账户来。
+//! Hand-rolled AMM instructions. Discriminators and account order follow the external program itself, and no external address appears here: target programs always come from whitelist accounts.
+
 
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::instruction::{AccountMeta, Instruction};
@@ -13,9 +13,9 @@ use crate::instructions::fees::ensure_ata;
 use crate::state::{AllowedDamm, Config, TokenConfig};
 use crate::utils::{burn_signed, close_account_signed, damm_pool_min_out, move_lamports, verify_damm_pool};
 
-// ---------- 外部程序指令判别子 ----------
-// 不再写死在代码里：四条判别子随白名单记录一起登记（`AllowedDamm::disc_*`），
-// 外部程序换 ABI 时新增一条记录即可，字节码不动。
+// External program instruction discriminators. They are no longer hardcoded: the four values are registered with the whitelist record (AllowedDamm::disc_*), so an ABI change only needs a new record and the bytecode stays put.
+
+
 const IX_SYNC_NATIVE: u8 = 17;
 
 fn rix(program: Pubkey, data: Vec<u8>, accounts: Vec<AccountMeta>) -> Instruction {
@@ -63,7 +63,7 @@ fn swap_ix(
             AccountMeta::new_readonly(payer, true),
             AccountMeta::new_readonly(prog_a, false),
             AccountMeta::new_readonly(prog_b, false),
-            // referral_token_account：不接推荐人时用程序 ID 占位（cp-amm 的 None 约定）
+            // referral_token_account: the program id is used as a placeholder when no referrer is involved (cp-amm's None convention).
             AccountMeta::new_readonly(program, false),
             AccountMeta::new_readonly(event_authority, false),
             AccountMeta::new_readonly(program, false),
@@ -79,8 +79,8 @@ fn sync_native_ix(token_program: Pubkey, account: Pubkey) -> Instruction {
     )
 }
 
-/// 从池子两个金库的原始账户数据里读 (mint, amount)。
-/// 按 SPL/Token-2022 基础布局：0..32 mint、64..72 amount（u64 LE）。
+/// Read (mint, amount) from the raw data of the pool's two vaults: SPL and Token-2022 base layout puts mint at 0..32 and amount at 64..72 (u64 LE).
+
 fn vault_mint_and_amount(vault: &UncheckedAccount) -> Result<(Pubkey, u64)> {
     let data = vault.try_borrow_data()?;
     require!(data.len() >= WSOL_ACCOUNT_LEN, FairError::InvalidParameter);
@@ -91,11 +91,11 @@ fn vault_mint_and_amount(vault: &UncheckedAccount) -> Result<(Pubkey, u64)> {
     Ok((Pubkey::new_from_array(mint), u64::from_le_bytes(amt)))
 }
 
-/// 2026-12-10 第三轮复核后删除：按 vault 余额算恒定乘积的方案可被
-/// 「往 vault 里转一笔币」直接操纵，报价地板改为读池内状态
-/// （`utils::damm_pool_min_out`）。`vault_mint_and_amount` 保留给别处读通道账户用。
+/// Removed after the 2026-12-10 third-round review: computing the constant product from vault balances can be manipulated by transferring tokens into the vault, so the quote floor now reads pool state (utils::damm_pool_min_out). vault_mint_and_amount is kept for other callers that read passthrough accounts.
 
-// ---------------------------------------------------------------- 回购销毁
+
+
+// ---------------------------------------------------------------- buyback and burn
 
 #[derive(Accounts)]
 pub struct BurnBuyback<'info> {
@@ -110,14 +110,14 @@ pub struct BurnBuyback<'info> {
     )]
     pub token_config: Account<'info, TokenConfig>,
 
-    /// CHECK: 销毁金库（SOL 来源）
+    /// CHECK: burn vault (source of SOL)
     #[account(mut, seeds = [BURN_VAULT_SEED], bump, address = config.burn_vault @ FairError::VaultMismatch)]
     pub burn_vault: UncheckedAccount<'info>,
 
     #[account(mut, address = config.mother_mint @ FairError::MotherMintMissing)]
     pub mother_mint: InterfaceAccount<'info, Mint>,
 
-    /// CHECK: WSOL mint 常量
+    /// CHECK: WSOL mint constant
     #[account(address = WSOL_MINT)]
     pub wsol_mint: UncheckedAccount<'info>,
 
@@ -128,9 +128,9 @@ pub struct BurnBuyback<'info> {
     )]
     pub pair_ata: InterfaceAccount<'info, TokenAccount>,
 
-    /// CHECK: 母币自己的 WSOL ATA（owner = 母币的 token_config），用它做解包通道。
-    /// 曾经这里是 config 名下全平台共用的那一个 ATA —— 任何人预置余额进去，
-    /// 别的币领池费时 close 就整包卷走了。现在每个币一个账户，谁也借不到谁的道。
+    /// CHECK: this mother token's own WSOL ATA, owned by its token_config, used as the unwrap channel. This used to be the single platform-wide ATA under config, so anyone could pre-fund it and any token claiming pool fees would sweep other tokens' balances on close. Each token now has its own account and nobody can borrow another's channel.
+
+
     #[account(mut)]
     pub wsol_ata: UncheckedAccount<'info>,
 
@@ -140,38 +140,38 @@ pub struct BurnBuyback<'info> {
     )]
     pub allowed_damm: Account<'info, AllowedDamm>,
 
-    /// CHECK: 外部 AMM 程序
+    /// CHECK: external AMM program
     pub damm_program: UncheckedAccount<'info>,
-    /// CHECK: 池
+    /// CHECK: pool
     #[account(mut)]
     pub pool: UncheckedAccount<'info>,
-    /// CHECK: 池权限
+    /// CHECK: pool authority
     pub pool_authority: UncheckedAccount<'info>,
-    /// CHECK: 池金库 a
+    /// CHECK: pool vault a
     #[account(mut)]
     pub token_a_vault: UncheckedAccount<'info>,
-    /// CHECK: 池金库 b
+    /// CHECK: pool vault b
     #[account(mut)]
     pub token_b_vault: UncheckedAccount<'info>,
-    /// CHECK: 事件权限
+    /// CHECK: event authority
     pub event_authority: UncheckedAccount<'info>,
 
     pub token_a_program: Interface<'info, TokenInterface>,
     pub token_b_program: Interface<'info, TokenInterface>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
-    /// CHECK: 本次调用者。WSOL 通道的押金必须由一个「system 程序名下的签名者」先垫，
-    /// 因为 ATA 程序建户时走的是 system transfer，程序自己的 PDA 当 payer 会被拒
-    /// （invalid program argument）。垫出去多少，本笔结束前原额退回，净账仍是 0。
+    /// CHECK: the caller. The WSOL channel deposit must be fronted by a signer owned by the system program, because the ATA program creates accounts through a system transfer and a program PDA as payer is rejected (invalid program argument). Whatever is fronted is returned in full before the instruction ends, so the net is zero.
+
+
     #[account(mut)]
     pub payer: Signer<'info>,
 }
 
 pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> {
     require!(!ctx.accounts.config.paused, FairError::Paused);
-    // 只有配置里登记的回购执行人（keeper 热钥）能调。
-    // 任何外部人都能调 -> 下一笔回购的时点对外可预测，前面挂卖单就能吃我们的价差。
-    // 改成单签执行后，外部看不到「什么时候买」；而钱本身依旧只能按市价买母币销毁，转不走。
+    // Only the buyback operator registered in config (the keeper hot key) may call this. If anyone could, the timing of the next buyback would be predictable and sell orders placed in front would eat our spread. With single-signer execution outsiders cannot see when the buy happens, and the money can still only be spent buying the mother token at market and burning it.
+
+
     require_keys_eq!(
         ctx.accounts.payer.key(),
         ctx.accounts.config.ops,
@@ -179,9 +179,9 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
     );
     require!(min_fair_out > 0, FairError::InvalidParameter);
 
-    // 老币运营不受白名单开关影响：`active` 只约束「新注册」（见 create / bind），
-    // 停掉一条旧记录不该把已经发出去的币的领费、回购、加池全部冻死。
-    // 全局急停另有 `paused`（admin 多签）。
+    // Existing tokens keep operating regardless of the whitelist switch: active only gates new registrations (see create and bind), and disabling an old record must not freeze fee claims, buybacks and add-liquidity for tokens already launched. The global emergency stop is paused, controlled by the admin multisig.
+
+
     let a = &ctx.accounts.allowed_damm;
     require_keys_eq!(
         ctx.accounts.damm_program.key(),
@@ -192,7 +192,7 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
         ctx.accounts.pool.key() == ctx.accounts.token_config.pool,
         FairError::PoolNotBound
     );
-    // 传进来的是哪条白名单记录，池就必须由那条记录的 config 派生；顺带对一次 0.5% 费率。
+    // Whichever whitelist record is passed in, the pool must derive from that record's config; the 0.5% fee rate is checked at the same time.
     {
         let pool_owner = *ctx.accounts.pool.owner;
         let data = ctx.accounts.pool.try_borrow_data()?;
@@ -205,8 +205,8 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
         )?;
     }
 
-    // WSOL 解包通道必须是这枚母币自己的 ATA：地址由 (token_config, WSOL) 唯一确定，
-    // 任何人塞不进第二个账户。
+    // The WSOL unwrap channel must be this mother token's own ATA, uniquely determined by (token_config, WSOL), so nobody can slip a second account in.
+
     let tc_key = ctx.accounts.token_config.key();
     let expected_wsol_ata = get_associated_token_address_with_program_id(
         &tc_key,
@@ -219,8 +219,8 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
         FairError::VaultMismatch
     );
 
-    // 先补建通道，再读余额：租金由本次调用者垫（PDA 垫不了，见 struct 注释），
-    // 关账把这笔租金退回金库、本笔结束前再原额退给调用者，净账为 0。
+    // Create the channel first, then read the balance: the rent is fronted by the caller because a PDA cannot front it, and on close the rent goes back to the vault and is returned to the caller before the instruction ends, netting to zero.
+
     let rent_paid = ensure_ata(
         &ctx.accounts.associated_token_program.to_account_info(),
         &ctx.accounts.wsol_ata.to_account_info(),
@@ -232,9 +232,9 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
         &[],
     )?;
 
-    // 金库不能一次清空：PDA 余额归零会被运行时回收，下一次由 system transfer 补钱进来时
-    // 账户会变成 system 名下，本程序就再也签不动它了。留够 0 字节的免租底线。
-    // 另外单笔最多 5 SOL：够一轮就把这一笔做完，剩下的留在金库等下一次。
+    // The vault must never be emptied in one go: a PDA with zero lamports is reaped by the runtime, and the next system transfer would leave it owned by the system program, after which this program can no longer sign for it. A rent-exempt floor of zero bytes is kept. A single call is also capped at 5 SOL: one round finishes in one call and the rest waits in the vault.
+
+
     let vault = ctx.accounts.burn_vault.to_account_info();
     let rent_min = Rent::get()?.minimum_balance(0);
     let available = vault.lamports().saturating_sub(rent_min);
@@ -262,12 +262,12 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
         &[],
     )?;
 
-    // 回购的链上滑点地板（2026-12-10 红字决定：恢复，容差 10%）。
-    // 2026-12-10 第三轮复核指出：原来按两个 vault 的余额做恒定乘积，而 vault 余额
-    // 任何人转一笔币就能改，地板等于没有。现在改成读池账户自己的 sqrt_price +
-    // liquidity 现算（见 utils::damm_pool_min_out），捐赠动不了这两个字段。
-    // 约束仍是三层叠加：只有 config.ops 能调 + 单笔 ≤ 5 SOL + 链上地板 10%，
-    // 调用方给的 min_fair_out 只能在这个地板之上加严。
+    // On-chain slippage floor for buyback (restored on 2026-12-10 with a 10% tolerance). The 2026-12-10 review found that the earlier constant-product floor built on both vault balances was meaningless, since anyone could transfer tokens in; the floor now reads the pool account's own sqrt_price and liquidity (utils::damm_pool_min_out), which donations cannot move. Three constraints still stack: only config.ops may call, at most 5 SOL per call, and the on-chain 10% floor, with a caller-supplied min_fair_out only able to tighten it.
+
+
+
+
+
     let min_out = {
         let pool_data = ctx.accounts.pool.try_borrow_data()?;
         damm_pool_min_out(
@@ -279,9 +279,9 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
     }
     .max(min_fair_out);
 
-    // 2. wSOL → 母币，直接进 config 的母币 ATA
-    //    通道账户归 token_config，DAMM 的 swap 又会把「payer」当成输入账户的 authority，
-    //    所以这里的 payer 必须是 token_config（不是 config），并且真的要给它签。
+    // 2. wSOL to mother token, straight into config's mother ATA. The channel account belongs to token_config and DAMM's swap treats the payer as the authority of the input account, so the payer here must be token_config rather than config, and it must actually sign.
+
+
     let tc_key = ctx.accounts.token_config.key();
     let mint_key = ctx.accounts.mother_mint.key();
     let tc_seeds: &[&[u8]] = &[TOKEN_CONFIG_SEED, mint_key.as_ref(), &[ctx.accounts.token_config.bump]];
@@ -331,7 +331,7 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
         .ok_or(FairError::MathOverflow)?;
     require!(bought >= min_out, FairError::BelowThreshold);
 
-    // 3. 真销毁：Token 指令 8，供应量真的减掉
+    // 3. Real burn: token instruction 8, so the supply really decreases.
     burn_signed(
         &ctx.accounts.token_a_program.to_account_info(),
         &ctx.accounts.pair_ata.to_account_info(),
@@ -341,8 +341,8 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
         &[&[CONFIG_SEED, &[ctx.accounts.config.bump]]],
     )?;
 
-    // 4. 通道收尾：关账把剩余租金退回 burn_vault，账户不留在链上等下一次。
-    //    换出是「全额进、全额出」，这里正常情况下只剩租金；关账同时把万一的零头解包回金库。
+    // 4. Close the channel: closing returns the remaining rent to burn_vault and leaves no account behind for the next round. The swap moves the full amount in and out, so normally only rent is left; closing also unwraps any dust back into the vault.
+
     close_account_signed(
         &ctx.accounts.token_b_program.to_account_info(),
         &ctx.accounts.wsol_ata.to_account_info(),
@@ -350,9 +350,9 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
         &ctx.accounts.token_config.to_account_info(),
         &[tc_seeds],
     )?;
-    // 把调用者垫的押金原额退回（关账已把那份租金送回金库，一进一出净账为 0）。
-    // 金库是 system 名下的账户（由普通转账建出来），只能走 system transfer；直接改 lamports
-    // 会被运行时判成 "instruction spent from the balance of an account it does not own"。
+    // Return the caller's deposit in full. Closing has already sent that rent back to the vault, so the two movements net to zero. The vault is owned by the system program (created by a plain transfer), so it can only be paid through a system transfer; editing lamports directly is rejected as instruction spent from the balance of an account it does not own.
+
+
     let refund = rent_paid.min(ctx.accounts.burn_vault.lamports());
     if refund > 0 {
         anchor_lang::system_program::transfer(
@@ -375,7 +375,7 @@ pub fn burn_buyback(ctx: Context<BurnBuyback>, min_fair_out: u64) -> Result<()> 
     Ok(())
 }
 
-// ---------------------------------------------------------------- 自动加池
+// ---------------------------------------------------------------- automatic add-liquidity
 
 #[derive(Accounts)]
 pub struct AddLiquidityVault<'info> {
@@ -390,20 +390,20 @@ pub struct AddLiquidityVault<'info> {
     )]
     pub token_config: Account<'info, TokenConfig>,
 
-    /// CHECK: 加池金库（SOL 来源）
+    /// CHECK: liquidity vault (source of SOL)
     #[account(mut, seeds = [LIQ_VAULT_SEED], bump, address = config.liq_vault @ FairError::VaultMismatch)]
     pub liq_vault: UncheckedAccount<'info>,
 
     #[account(mut, address = config.mother_mint @ FairError::MotherMintMissing)]
     pub fair_mint: InterfaceAccount<'info, Mint>,
 
-    /// CHECK: WSOL mint 常量
+    /// CHECK: WSOL mint constant
     #[account(address = WSOL_MINT)]
     pub wsol_mint: UncheckedAccount<'info>,
 
-    /// CHECK: WSOL 通道。本指令要求它是 `ATA(config, WSOL)`（见下方 expected_wsol_ata 等值断言）：
-    /// DAMM 的 add_liquidity 只认一个 payer，配对侧 pair_ata 与 position NFT 都归 config，
-    /// 通道只能与 config 同主。跨指令长期存在的通道（领池费、回购）才按各自 token_config 隔离。
+    /// CHECK: WSOL channel. This instruction requires ATA(config, WSOL), asserted below as expected_wsol_ata: DAMM's add_liquidity accepts a single payer, and both the pair ATA and the position NFT belong to config, so the channel must share config's owner. Only channels that persist across instructions (fee claim, buyback) are isolated per token_config.
+
+
     #[account(mut)]
     pub wsol_ata: UncheckedAccount<'info>,
 
@@ -420,36 +420,36 @@ pub struct AddLiquidityVault<'info> {
     )]
     pub allowed_damm: Account<'info, AllowedDamm>,
 
-    /// CHECK: 外部 AMM 程序
+    /// CHECK: external AMM program
     pub damm_program: UncheckedAccount<'info>,
-    /// CHECK: 池
+    /// CHECK: pool
     #[account(mut)]
     pub pool: UncheckedAccount<'info>,
-    /// CHECK: 池权限
+    /// CHECK: pool authority
     pub pool_authority: UncheckedAccount<'info>,
-    /// CHECK: 池金库 a
+    /// CHECK: pool vault a
     #[account(mut)]
     pub token_a_vault: UncheckedAccount<'info>,
-    /// CHECK: 池金库 b
+    /// CHECK: pool vault b
     #[account(mut)]
     pub token_b_vault: UncheckedAccount<'info>,
-    /// CHECK: 事件权限
+    /// CHECK: event authority
     pub event_authority: UncheckedAccount<'info>,
 
     /// CHECK: position
     #[account(mut)]
     pub position: UncheckedAccount<'info>,
-    /// CHECK: position NFT 账户
+    /// CHECK: position NFT account
     #[account(mut)]
     pub position_nft_account: UncheckedAccount<'info>,
-    /// CHECK: 新建 position 时必须是本笔新铸的 mint 且作为签名者；加到已有 position 时只作占位、不签名。
+    /// CHECK: when a new position is created this must be the freshly minted mint and a signer; when adding to an existing position it is only a placeholder and does not sign.
     #[account(mut)]
     pub position_nft_mint: UncheckedAccount<'info>,
     #[account(mut)]
     pub payer: Signer<'info>,
-    /// 加池执行人：必须是 `config.ops`。
-    /// 加池的「时点」本身就是攻击面（前置 swap 会改变地板所依赖的池状态），
-    /// 所以触发权不能留给任意 payer；滑点参数也由这个受控执行人给。
+    /// Add-liquidity operator: must be config.ops. The timing of add-liquidity is itself an attack surface, since a front-running swap changes the pool state the floor depends on, so the trigger cannot be left to an arbitrary payer; the slippage parameters come from this controlled operator too.
+
+
     #[account(constraint = operator.key() == config.ops @ FairError::Unauthorized)]
     pub operator: Signer<'info>,
 
@@ -470,9 +470,9 @@ pub fn add_liquidity_vault(
     require!(!ctx.accounts.config.paused, FairError::Paused);
     require!(liquidity_delta > 0, FairError::InvalidParameter);
     require!(min_fair_out > 0, FairError::InvalidParameter);
-    // 档位写死：一次就是 5 SOL（2.5 买 FAIR + 2.5 直接配对），没有上下限、没有中间值。
-    // 之前只校验 `> 5 SOL`，调用方传 5.000000001 SOL 也能过——档位一破，
-    // 「每满一档加一次」的金库口径就失效了，所以这里是等值检查。
+    // The tier is fixed: exactly 5 SOL per call (2.5 buys FAIR and 2.5 pairs directly), with no range and no intermediate value. The earlier check only required more than 5 SOL, so a caller passing 5.000000001 SOL got through and the one-tier-per-5-SOL vault convention broke; hence an equality check here.
+
+
     require!(
         sol_amount == AUTO_EXEC_MIN_LAMPORTS,
         FairError::InvalidParameter
@@ -481,13 +481,13 @@ pub fn add_liquidity_vault(
         ctx.accounts.liq_vault.lamports() >= sol_amount,
         FairError::InsufficientVaultBalance
     );
-    // 金库要「攒够一档还多出一点」才动手，免得把金库刚好清空到 0（账户会被回收）。
+    // The vault must hold one full tier plus a little extra before acting, so it is never emptied to exactly zero and reaped.
     require!(
         ctx.accounts.liq_vault.lamports() > AUTO_EXEC_MIN_LAMPORTS,
         FairError::BelowThreshold
     );
 
-    // 老币运营不受白名单开关影响（`active` 只管新注册，全局急停用 `paused`）。
+    // Existing tokens keep operating regardless of the whitelist switch: active only gates new registrations, and the global stop is paused.
     let a = &ctx.accounts.allowed_damm;
     require_keys_eq!(
         ctx.accounts.damm_program.key(),
@@ -498,8 +498,8 @@ pub fn add_liquidity_vault(
         ctx.accounts.pool.key() == ctx.accounts.token_config.pool,
         FairError::PoolNotBound
     );
-    // 传进来的是哪条白名单记录，池就必须是那条记录的 config 派生出来的 ——
-    // 多记录之后只比 active + program 等于「登记过某个 config 就放行」，传错记录也能过。
+    // Whichever whitelist record is passed in, the pool must derive from that record's config; with several records, comparing only active and program would let a wrong record through.
+
     {
         let pool_owner = *ctx.accounts.pool.owner;
         let data = ctx.accounts.pool.try_borrow_data()?;
@@ -512,10 +512,10 @@ pub fn add_liquidity_vault(
         )?;
     }
 
-    // WSOL 通道：这一条指令里「建 → 买 → 配对 → 关」全在一笔内完成，通道不会跨账户留在链上，
-    // 所以它按 config 派生（DAMM 的 add_liquidity 只认一个 payer，而配对侧 pair_ata 与
-    // position NFT 都归 config，通道只能跟 config 同主）。
-    // 领取池费/回购销毁那两处是跨指令长期存在的通道，才必须按各自 token_config 隔离。
+    // WSOL channel: this instruction creates, buys, pairs and closes inside one transaction, so the channel never persists and derives from config. DAMM's add_liquidity takes a single payer and both the pair ATA and the position NFT belong to config, so the channel must share config's owner. Only the fee claim and buyback channels persist and are therefore isolated per token_config.
+
+
+
     let expected_wsol_ata = get_associated_token_address_with_program_id(
         &ctx.accounts.config.key(),
         &WSOL_MINT,
@@ -530,8 +530,8 @@ pub fn add_liquidity_vault(
     let cfg_seeds: &[&[u8]] = &[CONFIG_SEED, &[ctx.accounts.config.bump]];
     let signer: &[&[&[u8]]] = &[cfg_seeds];
 
-    // 通道不存在就先建出来：押金由本次调用者垫（PDA 垫不了），关账时这笔租金回到金库、
-    // 本笔结束前再原额退给调用者，净账为 0。
+    // Create the channel if it does not exist: the deposit is fronted by the caller because a PDA cannot, and on close that rent returns to the vault and is refunded to the caller before the instruction ends, netting to zero.
+
     let rent_paid = ensure_ata(
         &ctx.accounts.associated_token_program.to_account_info(),
         &ctx.accounts.wsol_ata.to_account_info(),
@@ -542,7 +542,7 @@ pub fn add_liquidity_vault(
         &ctx.accounts.token_b_program.to_account_info(),
         &[],
     )?;
-    // 建通道的租金是从 liq_vault 出的，出完再确认还剩得下这一档 5 SOL。
+    // The rent for creating the channel comes out of liq_vault, and the balance must still cover the 5 SOL tier afterwards.
     require!(
         ctx.accounts.liq_vault.lamports() >= sol_amount,
         FairError::InsufficientVaultBalance
@@ -552,10 +552,10 @@ pub fn add_liquidity_vault(
     let keep_part = sol_amount.saturating_sub(buy_part);
     require!(buy_part > 0 && keep_part > 0, FairError::InvalidParameter);
 
-    // 买这一半同样用地板：与回购同一个函数（读池内 sqrt_price + liquidity），
-    // 调用方给的 min_fair_out 只能加严。加池不是无许可调用：执行人必须是 config.ops
-    // 并签名（见 AddLiquidityVault 的 operator 约束），所以这里的 adversary 是
-    // 「被控的 ops 热钥」，地板就是它作恶时的硬下限。
+    // The buy half uses the same floor as buyback (reading the pool's sqrt_price and liquidity), and a caller-supplied min_fair_out can only tighten it. Add-liquidity is not permissionless: the operator must be config.ops and must sign, so the adversary here is a compromised ops hot key and the floor is the hard lower bound against it.
+
+
+
     let min_out = {
         let pool_data = ctx.accounts.pool.try_borrow_data()?;
         damm_pool_min_out(
@@ -568,7 +568,7 @@ pub fn add_liquidity_vault(
     .max(min_fair_out);
     require!(min_out > 0, FairError::InvalidParameter);
 
-    // 1. 买一半：SOL → wSOL → 母币
+    // 1. Buy half: SOL to wSOL to mother token.
     anchor_lang::system_program::transfer(
         CpiContext::new_with_signer(
             ctx.accounts.system_program.to_account_info(),
@@ -635,7 +635,7 @@ pub fn add_liquidity_vault(
         .ok_or(FairError::MathOverflow)?;
     require!(bought >= min_out, FairError::InvalidParameter);
 
-    // 2. 存一半：SOL → wSOL，留在账户里做配对
+    // 2. Park half: SOL to wSOL, left in the account for pairing.
     anchor_lang::system_program::transfer(
         CpiContext::new_with_signer(
             ctx.accounts.system_program.to_account_info(),
@@ -656,11 +656,11 @@ pub fn add_liquidity_vault(
         &[],
     )?;
 
-    // 3. 加流动性 + 永久锁。
-    //    position 恒为 bind_pool 时写下的那一个：`bind_pool` 一次就把 pool / position /
-    //    position_nft 全部落库，而本指令要求 `token_config.pool != default`，
-    //    所以「现场新建 position」这条分支永远不会被执行（原来那一段是死代码，已删）。
-    //    删掉它还顺带拿掉了 position_nft_mint 必须签名的要求 —— 少一个可被利用的入口。
+    // 3. Add liquidity and lock it permanently. The position is always the one recorded by bind_pool, which stores pool, position and position_nft in one go, and this instruction requires token_config.pool to be set, so the create-a-new-position branch could never run (it was dead code and has been deleted, which also removed the requirement that position_nft_mint sign and closed one exploitable entry).
+
+
+
+
     require_keys_eq!(
         ctx.accounts.position.key(),
         ctx.accounts.token_config.position,
@@ -672,8 +672,8 @@ pub fn add_liquidity_vault(
         FairError::InvalidPosition
     );
 
-    // 配对账本的起点：这一档留作配对的 wSOL 实际有多少（含别人预先塞进来的余额，
-    // 因此下面的「用掉多少」用差值算，不会被预充值干扰）。
+    // Starting point of the pairing ledger: how much wSOL is actually reserved for pairing in this tier, including balances others pre-sent, so the amount used is computed as a difference and pre-funding cannot skew it.
+
     let (_pair_mint, pair_before) = vault_mint_and_amount(&ctx.accounts.wsol_ata)?;
 
     let mut data = Vec::with_capacity(8 + 16 + 8 + 8);
@@ -721,15 +721,15 @@ pub fn add_liquidity_vault(
         signer,
     )?;
 
-    // 配对侧：上限与下限一起校验（2026-12-10 红字决定：加下限，阈值 90%）。
-    // 上限：用掉的 wSOL 不能超过这一档拨给配对的预算，没用完的部分第 4 步原路退回 liq_vault。
-    // 下限：配对预算必须真正用掉至少 90%，否则就是「只买不配」——传一个 delta = 1 的调用
-    // 也能让合约先吃掉 2.5 SOL 的买盘，买到的 FAIR 停在 config 的 ATA 里等下一轮，
-    // 白皮书写的「链上不存在买了还没加的中间态」就不成立。
-    // 阈值取 90% 而不是 95%：keeper 按配对预算的 97% 报价，扣掉池费与取整后还有余量，
-    // 3% 的报价容忍也要留空间；90% 已经足以把 delta 极小这类调用拒掉。
-    // 之前 6041 的那次回归，是用例传的 delta 与 5 SOL 档位不匹配，属于用例不合口径，
-    // 地板机制本身在买入侧（:557 起）一直是有且能过的。
+    // Pairing side: upper and lower bounds are checked together (the lower bound was added on 2026-12-10 with a 90% threshold). Upper bound: wSOL spent may not exceed the pairing budget for this tier, and the unused part returns to liq_vault in step 4. Lower bound: at least 90% of the pairing budget must actually be spent, otherwise it is buy-without-pairing, and a call with delta = 1 would still take 2.5 SOL of the buy while the FAIR bought sits in config's ATA waiting for the next tier, which would falsify the whitepaper claim that no bought-but-unpaired state exists on-chain. The threshold is 90% rather than 95% because the keeper quotes 97% of the budget, leaving room after pool fees and rounding plus the 3% quote tolerance, and 90% already rejects tiny deltas. The earlier 6041 regression was a test case whose delta did not match the 5 SOL tier, not a floor failure: the buy-side floor has always applied and passed.
+
+
+
+
+
+
+
+
     {
         let (_pair_mint, pair_after) = vault_mint_and_amount(&ctx.accounts.wsol_ata)?;
         let used_pair = pair_before
@@ -747,11 +747,11 @@ pub fn add_liquidity_vault(
         );
     }
 
-    // 配对侧（本币 FAIR）：与 wSOL 侧同一口径，只认「本次买入的 FAIR」。
-    // 早先只校验 wSOL 侧，FAIR 侧没人管：买进来的 FAIR 只要没被配对进池，就以
-    // 「config 名下 ATA 余额」的形式留到下一档（本地回归实测残留 496.357702646 FAIR，
-    // 池里 wSOL 侧却已用满），白皮书那句「链上不存在买了还没加的中间态」在 FAIR 侧是假的。
-    // 现在两侧都要 90%：FAIR 没用完 → 拒绝；wSOL 没用完 → 第 4 步把余量退回金库。
+    // Pairing side for the token itself: the same convention, counting only the FAIR bought in this call. Earlier only the wSOL side was checked, so FAIR that was bought but not paired stayed as a token_config ATA balance into the next tier (the local regression measured 496.357702646 FAIR left behind while the wSOL side was fully used), which falsified the whitepaper claim on the FAIR side. Both sides now require 90%: unused FAIR means rejection, unused wSOL is returned to the vault in step 4.
+
+
+
+
     {
         ctx.accounts.pair_ata.reload()?;
         let fair_after = ctx.accounts.pair_ata.amount;
@@ -771,8 +771,8 @@ pub fn add_liquidity_vault(
         );
     }
 
-    // 永久锁：每次加池都把新增部分锁进去，保证 liq_vault 加进来的流动性
-    // 永远不回到任何人手里（position 与 NFT 都在 bind_pool 时落库，这里不再回写）。
+    // Permanent lock: every add-liquidity locks the new portion, so the liquidity the liq_vault contributes never returns to anyone (the position and NFT were recorded by bind_pool and are not rewritten here).
+
     {
         let mut data = Vec::with_capacity(8 + 16);
         data.extend_from_slice(&ctx.accounts.allowed_damm.disc_permanent_lock);
@@ -802,8 +802,8 @@ pub fn add_liquidity_vault(
         )?;
     }
 
-    // 4. 通道收尾：没用完的配对预算（wSOL）与租金一起关账退回 liq_vault。
-    //    通道归 config（本条指令内建、本条指令内关），关账也用 config 签。
+    // 4. Close the channel: the unused wSOL pairing budget and the rent go back to liq_vault together. The channel belongs to config, created and closed inside this instruction, and closing is signed by config as well.
+
     close_account_signed(
         &ctx.accounts.token_b_program.to_account_info(),
         &ctx.accounts.wsol_ata.to_account_info(),
@@ -811,8 +811,8 @@ pub fn add_liquidity_vault(
         &ctx.accounts.config.to_account_info(),
         &[cfg_seeds],
     )?;
-    // 押金退回调用者（关账已把那笔租金送回金库，一进一出净账为 0）。
-    // 金库归 system 程序，只能走 system transfer，不能直接改 lamports。
+    // Refund the deposit to the caller. Closing has already returned that rent to the vault, so the two movements net to zero. The vault belongs to the system program, so only a system transfer works and lamports cannot be edited directly.
+
     let refund = rent_paid.min(ctx.accounts.liq_vault.lamports());
     if refund > 0 {
         anchor_lang::system_program::transfer(
@@ -837,7 +837,7 @@ pub fn add_liquidity_vault(
     Ok(())
 }
 
-// ---------------------------------------------------------------- 池费领取
+// ---------------------------------------------------------------- pool fee claim
 
 #[derive(Accounts)]
 pub struct ClaimPoolFee<'info> {
@@ -855,20 +855,20 @@ pub struct ClaimPoolFee<'info> {
     #[account(mut, address = token_config.mint @ FairError::InvalidParameter)]
     pub fair_mint: InterfaceAccount<'info, Mint>,
 
-    /// CHECK: WSOL mint 常量
+    /// CHECK: WSOL mint constant
     #[account(address = WSOL_MINT)]
     pub wsol_mint: UncheckedAccount<'info>,
 
-    /// CHECK: 这枚币自己的 WSOL ATA（owner = 本币的 token_config），地址由 (token_config, WSOL) 唯一确定。
-    /// 旧口径是全平台共用 config 名下那一个：任何币领费时 close 都会把别的币加池剩下的 WSOL
-    /// 一并卷进自己的 TokenConfig、再按 85% 分给 creator。现在每币一账户，借不到别人的钱。
+    /// CHECK: this token's own WSOL ATA, owned by its token_config and uniquely determined by (token_config, WSOL). The old convention shared the single ATA under config, so closing while claiming fees swept other tokens' leftover add-liquidity WSOL into the claiming token's TokenConfig and split 85% of it to the creator. Each token now has its own account and cannot reach another's money.
+
+
     #[account(mut)]
     pub wsol_ata: UncheckedAccount<'info>,
 
-    /// 收款 ATA（币侧）。归「position NFT 的持有者」：母币是 config、子币是这枚币自己的 token_config。
-    /// 和 bind_pool 的加固二、fees.rs 的 creator 口径完全一致 —— 三处必须是同一个 owner，
-    /// 否则 DAMM 的 ClaimPositionFee 会按 NFT 归属报 InvalidAuthority（6053，本地实测）。
-    /// 这条指令跨母子通用（任何币都可能迁到 DAMM），所以必须分流，不能写死 config。
+    /// Beneficiary ATA on the token side, owned by the position NFT holder: config for the mother and the token's own token_config for a child. This matches bind_pool hardening 2 and the creator convention in fees.rs, and all three must use the same owner, otherwise DAMM's ClaimPositionFee fails with InvalidAuthority (6053, measured locally). The instruction serves both mother and children, since any token can migrate to DAMM, so the owner must be branched rather than hardcoded to config.
+
+
+
     #[account(
         mut,
         constraint = pair_ata.mint == fair_mint.key() @ FairError::InvalidParameter,
@@ -884,40 +884,40 @@ pub struct ClaimPoolFee<'info> {
     )]
     pub allowed_damm: Account<'info, AllowedDamm>,
 
-    /// CHECK: 外部 AMM 程序
+    /// CHECK: external AMM program
     pub damm_program: UncheckedAccount<'info>,
-    /// CHECK: 池
+    /// CHECK: pool
     pub pool: UncheckedAccount<'info>,
-    /// CHECK: 池权限
+    /// CHECK: pool authority
     pub pool_authority: UncheckedAccount<'info>,
-    /// CHECK: 池金库 a
+    /// CHECK: pool vault a
     #[account(mut)]
     pub token_a_vault: UncheckedAccount<'info>,
-    /// CHECK: 池金库 b
+    /// CHECK: pool vault b
     #[account(mut)]
     pub token_b_vault: UncheckedAccount<'info>,
     /// CHECK: position
     #[account(mut, address = token_config.position @ FairError::PoolNotBound)]
     pub position: UncheckedAccount<'info>,
-    /// CHECK: position NFT 账户
+    /// CHECK: position NFT account
     pub position_nft_account: UncheckedAccount<'info>,
-    /// CHECK: 事件权限
+    /// CHECK: event authority
     pub event_authority: UncheckedAccount<'info>,
 
     pub token_a_program: Interface<'info, TokenInterface>,
     pub token_b_program: Interface<'info, TokenInterface>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
-    /// CHECK: 本次调用者。WSOL 通道押金必须由「system 程序名下的签名者」垫付（PDA 当 payer
-    /// 会被 ATA 程序的 system create_account 拒掉），本笔结束前原额退回，净账为 0。
+    /// CHECK: the caller. The WSOL channel deposit must be fronted by a signer owned by the system program, since a PDA as payer is rejected by the ATA program's system create_account; the amount is refunded before the instruction ends, netting to zero.
+
     #[account(mut)]
     pub payer: Signer<'info>,
 }
 
 pub fn claim_pool_fee(ctx: Context<ClaimPoolFee>) -> Result<()> {
     require!(!ctx.accounts.config.paused, FairError::Paused);
-    // 池必须是这个币自己绑定的那个池。外部 AMM 虽然也会按 position 校验，但绑定关系
-    // 应该由本程序先认：拿另一个池来领费，不该走到 CPI 那一步才被拒。
+    // The pool must be the one this token bound itself to. The external AMM would also check it through the position, but the binding should be enforced here first: claiming fees against another pool should not get as far as the CPI.
+
     require_keys_eq!(
         ctx.accounts.pool.key(),
         ctx.accounts.token_config.pool,
@@ -925,14 +925,14 @@ pub fn claim_pool_fee(ctx: Context<ClaimPoolFee>) -> Result<()> {
     );
 
     let a = &ctx.accounts.allowed_damm;
-    // 老币运营不受白名单开关影响（`active` 只管新注册；全局急停用 `paused`）。
+    // Existing tokens keep operating regardless of the whitelist switch: active only gates new registrations, and the global stop is paused.
     require_keys_eq!(
         ctx.accounts.damm_program.key(),
         a.program,
         FairError::DammNotAllowed
     );
-    // 传进来的是哪条白名单记录，池就必须是那条记录的 config 派生出来的 ——
-    // 与 bind / 回购 / 加池共用同一条规则，传错 config 必然在这里挂掉。
+    // Whichever whitelist record is passed in, the pool must derive from that record's config; the same rule is shared by bind, buyback and add-liquidity, so a wrong config always fails here.
+
     {
         let pool_owner = *ctx.accounts.pool.owner;
         let data = ctx.accounts.pool.try_borrow_data()?;
@@ -945,8 +945,8 @@ pub fn claim_pool_fee(ctx: Context<ClaimPoolFee>) -> Result<()> {
         )?;
     }
 
-    // WSOL 通道：必须是这枚币自己的 ATA（(token_config, WSOL) 唯一确定），
-    // 不再借用 config 名下全平台共用的那一个。
+    // WSOL channel: must be this token's own ATA, uniquely determined by (token_config, WSOL), and no longer borrows the single platform-wide account under config.
+
     let tc_key = ctx.accounts.token_config.key();
     let expected_wsol_ata = get_associated_token_address_with_program_id(
         &tc_key,
@@ -958,8 +958,8 @@ pub fn claim_pool_fee(ctx: Context<ClaimPoolFee>) -> Result<()> {
         expected_wsol_ata,
         FairError::VaultMismatch
     );
-    // 通道不存在就先建出来：押金由本次调用者垫，关账时随费一起落到 token_config、
-    // 本笔结束前再把那一份原额退给调用者，token_config 的净增额恰好就是本次池费。
+    // Create the channel if it does not exist: the caller fronts the deposit, on close the fee plus that rent lands in token_config, and the rent portion is refunded to the caller before the instruction ends, so token_config's net increase is exactly this claim.
+
     let before = ctx.accounts.token_config.to_account_info().lamports();
     let rent_paid = ensure_ata(
         &ctx.accounts.associated_token_program.to_account_info(),
@@ -976,10 +976,10 @@ pub fn claim_pool_fee(ctx: Context<ClaimPoolFee>) -> Result<()> {
     let tc_seeds: &[&[u8]] = &[TOKEN_CONFIG_SEED, fair_key.as_ref(), &tc_bump_arr];
     let cfg_seeds: &[&[u8]] = &[CONFIG_SEED, &[ctx.accounts.config.bump]];
 
-    // 这次 CPI 的 owner 必须是「position NFT 的持有者」，DAMM 只认它签名：
-    //   母币 —— 建池第 5 步把 creator 转给了 config，NFT 落在 config 名下；
-    //   子币 —— creator 是这枚币自己的 token_config（曲线费也只认它签），NFT 落在 token_config 名下。
-    // 和 bind_pool 加固二、fees.rs claim_curve_fees 是同一个 owner 口径，三处必须一致。
+    // The owner of this CPI must be the position NFT holder, since DAMM only accepts its signature: for the mother, step 5 of pool creation transferred the creator to config and the NFT sits under config; for a child, the creator is the token's own token_config (curve fees also require its signature) and the NFT sits under token_config. This matches bind_pool hardening 2 and claim_curve_fees in fees.rs, and all three must use the same owner convention.
+
+
+
     let is_mother = ctx.accounts.token_config.is_mother;
     let owner_info = if is_mother {
         ctx.accounts.config.to_account_info()
@@ -1033,9 +1033,9 @@ pub fn claim_pool_fee(ctx: Context<ClaimPoolFee>) -> Result<()> {
         &signer_groups,
     )?;
 
-    // wSOL 解包：关掉这枚币自己的 ATA，把「刚领到的费 + 自己垫的租金」一起退回到 token_config。
-    // 租金本来就是 token_config 出的，所以它的净增额恰好就是本次池费；
-    // 后续 split_*_fees 按 4/3/2/1 或 85/10/5 分账，钱不落在任何人的私钥里。
+    // Unwrap wSOL: close this token's own ATA and return the claimed fee plus the fronted rent to token_config. The rent originally came from token_config, so its net increase is exactly this claim; split_*_fees then distributes 4/3/2/1 or 85/10/5, and the money never rests in anyone's private key.
+
+
     close_account_signed(
         &ctx.accounts.token_b_program.to_account_info(),
         &ctx.accounts.wsol_ata.to_account_info(),
@@ -1043,7 +1043,7 @@ pub fn claim_pool_fee(ctx: Context<ClaimPoolFee>) -> Result<()> {
         &ctx.accounts.token_config.to_account_info(),
         &[tc_seeds],
     )?;
-    // 押金退回调用者：token_config 本次净增 = 池费 + 押金，减掉押金才是真费。
+    // Refund the deposit to the caller: token_config's net increase is the claim plus the deposit, so subtracting the deposit leaves the real fee.
     let gross = ctx
         .accounts
         .token_config

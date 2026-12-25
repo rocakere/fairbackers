@@ -7,7 +7,7 @@ use crate::errors::FairError;
 use crate::state::Config;
 use crate::utils::transfer_signed;
 
-/// 5% 预留的线性释放：180 天悬崖后起算，480 天释放完毕。
+/// Linear release of the 5% reserve: a 180-day cliff, then release completes over 480 days.
 #[derive(Accounts)]
 pub struct HarvestDevVesting<'info> {
     #[account(mut, seeds = [CONFIG_SEED], bump = config.bump)]
@@ -16,7 +16,7 @@ pub struct HarvestDevVesting<'info> {
     #[account(address = config.mother_mint @ FairError::MotherMintMissing)]
     pub mother_mint: InterfaceAccount<'info, Mint>,
 
-    /// CHECK: 5% 的所有者，PDA 派生；曲线程序把 leftover 提到它名下的 ATA
+    /// CHECK: owner of the 5%, a derived PDA whose ATA receives the leftover from the curve program
     #[account(
         seeds = [DEV_VAULT_SEED],
         bump,
@@ -24,7 +24,7 @@ pub struct HarvestDevVesting<'info> {
     )]
     pub dev_vault: UncheckedAccount<'info>,
 
-    /// 5000 万实际存放的账户，owner 是 dev_vault。
+    /// The account that actually holds the 50,000,000, owned by dev_vault.
     #[account(
         mut,
         associated_token::mint = mother_mint,
@@ -33,16 +33,16 @@ pub struct HarvestDevVesting<'info> {
     )]
     pub dev_vault_ata: InterfaceAccount<'info, TokenAccount>,
 
-    /// 受益人本身。`init_if_needed` 建户时要把它当账户用（CPA 需要 authority 的
-    /// AccountInfo），所以单独列出来，地址写死在 config 里 —— 不能拿它给任意地址开户。
-    /// CHECK: 地址由 config.dev_beneficiary 锁定，不读其数据
+    /// The beneficiary itself. init_if_needed needs it as an account when creating accounts, since the CPA needs the authority's AccountInfo, so it is listed separately with its address fixed in config; this way it cannot be used to open accounts for arbitrary addresses. CHECK: the address is locked by config.dev_beneficiary and its data is not read
+
+
     #[account(address = config.dev_beneficiary @ FairError::InvalidParameter)]
     pub dev_beneficiary: UncheckedAccount<'info>,
 
-    /// 5% 的实际收款 ATA。改 `init_if_needed`：受益人可能从来没持有过母币，
-    /// 之前要求账户已存在，等于把「第一次领取」卡在运维手动建户上。
-    /// 建户的 payer 由调用者出（PDA 垫不了），但 authority 被上面那个账户钉死，
-    /// 所以不可能被用来给任意地址开账户。
+    /// The ATA that actually receives the 5%. Changed to init_if_needed because the beneficiary may never have held the mother token, and requiring an existing account would leave the first claim blocked on manual account creation by operations. The payer for creating it comes from the caller, since a PDA cannot front it, but the authority is pinned by the account above, so it can never be used to open accounts for arbitrary addresses.
+
+
+
     #[account(
         init_if_needed,
         payer = payer,
@@ -75,8 +75,8 @@ pub fn harvest_dev_vesting(ctx: Context<HarvestDevVesting>) -> Result<()> {
         .unwrap_or(-1);
     require!(elapsed > 0, FairError::VestingNotStarted);
 
-    // 阶梯释放：每满 DEV_PERIOD_SECS 放一期（每期 total / DEV_PERIODS），满 10 期即全部释放。
-    // 不是连续线性：期内任何时刻的累计可领量都停在上一个整期的位置。
+    // Stepped release: one tranche per full DEV_PERIOD_SECS (total / DEV_PERIODS each), and everything is released after 10 tranches. This is not continuous linear release: at any moment inside a period the claimable total stays at the previous whole tranche.
+
     let total = (TOKEN_TOTAL_SUPPLY as u128 * DEV_RESERVE_BPS as u128 / BPS_DENOM as u128) as u64;
     let periods = ((elapsed / DEV_PERIOD_SECS) as u64).min(DEV_PERIODS);
     let vested: u64 = (total as u128 * periods as u128 / DEV_PERIODS as u128) as u64;
@@ -106,17 +106,17 @@ pub fn harvest_dev_vesting(ctx: Context<HarvestDevVesting>) -> Result<()> {
     Ok(())
 }
 
-/// 运营金库：1/10 的 SOL 直接归集给运营多签，任何人可触发，落点写死在 config.ops_owner。
+/// Operations vault: one tenth of the SOL is collected straight to the operations multisig, triggerable by anyone, with the destination fixed in config.ops_owner.
 #[derive(Accounts)]
 pub struct SweepOpsVault<'info> {
     #[account(seeds = [CONFIG_SEED], bump = config.bump)]
     pub config: Account<'info, Config>,
 
-    /// CHECK: 运营金库（System-owned 零数据 PDA，只能由系统程序带签名转出）
+    /// CHECK: operations vault (a System-owned PDA with zero data, from which only the system program can transfer with a signature)
     #[account(mut, address = config.ops_vault @ FairError::VaultMismatch)]
     pub ops_vault: UncheckedAccount<'info>,
 
-    /// CHECK: 运营多签收款地址，写死在 config 里
+    /// CHECK: the operations multisig recipient address, fixed in config
     #[account(mut, address = config.ops_owner @ FairError::VaultMismatch)]
     pub ops_owner: UncheckedAccount<'info>,
 
@@ -129,8 +129,8 @@ pub fn sweep_ops_vault(ctx: Context<SweepOpsVault>) -> Result<()> {
     let amount = src.lamports();
     require!(amount > 0, FairError::InsufficientVaultBalance);
 
-    // 金库是 System-owned 的零数据 PDA：直接改它的 lamports 会被运行时拒绝
-    // （ExternalAccountLamportSpend）。只能由系统程序以 PDA 签名转出。
+    // The vault is a System-owned PDA with zero data, so editing its lamports directly is rejected by the runtime (ExternalAccountLamportSpend). Only a system transfer signed by the PDA can move money out.
+
     let (vault_key, vault_bump) = Pubkey::find_program_address(&[OPS_VAULT_SEED], &crate::ID);
     require_keys_eq!(vault_key, src.key(), FairError::VaultMismatch);
     let seeds: &[&[u8]] = &[OPS_VAULT_SEED, &[vault_bump]];
