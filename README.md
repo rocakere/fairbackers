@@ -8,13 +8,13 @@ third-party review. Nothing else lives here: no front end, no scripts, no intern
 | Item | Value |
 | --- | --- |
 | Program ID | `fairMPLfy3SzF2zXoM326YFg4K4dku3b79Nq44JJd7f` |
-| Network | devnet (mainnet uses the same source and the same build command) |
-| Upgrade authority | `JAw2puwRMQ3z29sv7LnHn5x12SprJfVhCg6qQUeq4DHk` (not revoked) |
+| Networks | `mainnet-beta` and `devnet` share this address; this repository is the source for both deployments |
+| Upgrade authority | mainnet `9G94KPpvS297Fk9DgH8oi1aif2hbBkdEqutWiV6HnoCb` (cold wallet 1) · devnet `JAw2puwRMQ3z29sv7LnHn5x12SprJfVhCg6qQUeq4DHk` — neither revoked |
 | Instruction count | 25 |
-| Artifact | `fair_core.so`, 707,080 B |
-| Artifact sha256 | `6a3dc5f8a0a030ace3be3859db773828ffbaf9bd59e99ccd0594471fea9c6e11` |
-| Verifiable hash | `e27752db1455cba1b5cb229f1bb77dc29ec1277fca2e18a58034b5a9648c53d5` (on-chain = rebuilt) |
-| Verify record | commit `09e65386` · slot `531905917` · tx `3ndTMSb7HNCE3T9dCmMfvgADgJFrBzs6ejYqfe8BAsWcu91NB9dGMxwipPYaAV3pmawE88c2cbVFHVpw8eZdnBjE` |
+| Artifact | `fair_core.so`, 739,280 B |
+| Artifact sha256 | `55f4ac5f997d4b49f9543af62a030f2de4f8213241858d907b0aadef43e9c284` |
+| On-chain match | ProgramData `HJSj1sjnHrHvPTLoEZvDdNeB3p7gsoqusEHS1XS5XbpS` holds an ELF with exactly this sha256 on both clusters (read over RPC on 2026-12-25); mainnet deploy slot `482633638`, devnet deploy slot `532738860` |
+| Verification | Solscan's mainnet program page reports `Program is verified` (2026-12-25). An earlier devnet verify record from commit `09e65386` (slot `531905917`) predates both current deployments and is historical only. |
 | Toolchain | Solana/Agave **v4.4.1** (SBPF v3) + Anchor **0.31.0** |
 | Build command | `solana-verify build --library-name fair_core --arch v3` |
 
@@ -28,7 +28,7 @@ solana-verify build --library-name fair_core --arch v3 \
 solana-verify get-executable-hash target/deploy/fair_core.so
 
 # compare against the program on chain
-solana-verify get-program-hash -u https://api.devnet.solana.com \
+solana-verify get-program-hash -u https://api.mainnet-beta.solana.com \
   fairMPLfy3SzF2zXoM326YFg4K4dku3b79Nq44JJd7f
 ```
 
@@ -98,13 +98,13 @@ the new record", while old records keep serving old tokens with unchanged byteco
 | 项 | 值 |
 | --- | --- |
 | Program ID | `fairMPLfy3SzF2zXoM326YFg4K4dku3b79Nq44JJd7f` |
-| 网络 | devnet（主网使用同一份源码、同一条构建命令） |
-| 升级权限 | `JAw2puwRMQ3z29sv7LnHn5x12SprJfVhCg6qQUeq4DHk`（未弃权） |
+| 网络 | `mainnet-beta` 与 `devnet` 同一地址；本仓库是这两个部署的源码 |
+| 升级权限 | 主网 `9G94KPpvS297Fk9DgH8oi1aif2hbBkdEqutWiV6HnoCb`（冷钱包1）· devnet `JAw2puwRMQ3z29sv7LnHn5x12SprJfVhCg6qQUeq4DHk`，均未弃权 |
 | 指令数 | 25 |
-| 构建产物 | `fair_core.so`，707,080 B |
-| 产物 sha256 | `6a3dc5f8a0a030ace3be3859db773828ffbaf9bd59e99ccd0594471fea9c6e11` |
-| 可验证哈希 | `e27752db1455cba1b5cb229f1bb77dc29ec1277fca2e18a58034b5a9648c53d5`（链上 = 重建） |
-| verify 记录 | commit `09e65386` · slot `531905917` |
+| 构建产物 | `fair_core.so`，739,280 B |
+| 产物 sha256 | `55f4ac5f997d4b49f9543af62a030f2de4f8213241858d907b0aadef43e9c284` |
+| 链上核对 | ProgramData `HJSj1sjnHrHvPTLoEZvDdNeB3p7gsoqusEHS1XS5XbpS` 内的 ELF 在两条链上的 sha256 与上表完全一致（2026-12-25 经 RPC 读取）；主网部署 slot `482633638`、devnet slot `532738860` |
+| 验证状态 | Solscan 主网程序页显示 `Program is verified`（2026-12-25）；早前 devnet 的 verify 记录（commit `09e65386`、slot `531905917`）早于当前两次部署，仅作历史 |
 | 工具链 | Solana/Agave **v4.4.1**（SBPF v3）+ Anchor **0.31.0** |
 | 构建命令 | `solana-verify build --library-name fair_core --arch v3` |
 
