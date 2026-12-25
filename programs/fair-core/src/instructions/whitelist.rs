@@ -10,21 +10,21 @@ use crate::utils::verify_damm_config_guarded;
 pub struct AllowCurveArgs {
     pub pool_seed: [u8; 8],
     pub pool_seed_len: u8,
-    /// 历史字段：早先用来在派生池地址时决定两个 mint 的先后。现已两种顺序都认，
-    /// 保留下只为不破坏已有调用方的参数布局。
+    /// Legacy field, once used to decide the order of the two mints when deriving the pool address. Both orders are accepted now, and it is kept only so the argument layout of existing callers does not break.
+
     pub sort_desc: bool,
-    /// 池账户偏移
+    /// Pool account offsets
     pub pool_config_off: u16,
     pub pool_creator_off: u16,
     pub pool_base_mint_off: u16,
     pub pool_base_reserve_off: u16,
     pub pool_quote_reserve_off: u16,
-    /// 配置账户偏移；0 表示该表不校验该项
+    /// Config account offsets; 0 means that check is skipped for this table
     pub cfg_leftover_off: u16,
     pub cfg_threshold_off: u16,
     pub cfg_supply_off: u16,
-    /// 配置表里起始费率（`cliff_fee_numerator`，1e9 记 100%）的偏移。
-    /// 落库时按这个偏移读配置表真值，和合约常量对一遍，而不是把常量抄进表里再自比。
+    /// Offset of the starting fee rate in the config table (cliff_fee_numerator, 1e9 recorded as 100%). At registration the real value is read at this offset and compared with the contract constant, instead of copying the constant into the table and comparing it with itself.
+
     pub cfg_fee_off: u16,
 }
 
@@ -37,10 +37,10 @@ pub struct AllowCurve<'info> {
     #[account(seeds = [CONFIG_SEED], bump = config.bump, has_one = admin @ FairError::Unauthorized)]
     pub config: Account<'info, Config>,
 
-    /// CHECK: 白名单目标程序，仅校验可执行
+    /// CHECK: whitelisted target program, only checked to be executable
     pub dbc_program: UncheckedAccount<'info>,
 
-    /// CHECK: 白名单目标配置账户，仅作为种子与读取源
+    /// CHECK: whitelisted target config account, used only as a seed and read source
     pub dbc_config: UncheckedAccount<'info>,
 
     #[account(
@@ -61,10 +61,10 @@ pub fn allow_curve(ctx: Context<AllowCurve>, args: AllowCurveArgs) -> Result<()>
         args.pool_seed_len > 0 && args.pool_seed_len as usize <= 8,
         FairError::InvalidParameter
     );
-    // base mint 的偏移落在 Anchor 判别子（8 字节）里就永远是错的，落库前拦掉。
+    // A base mint offset that lands inside the Anchor discriminator, the first 8 bytes, is always wrong and is rejected before the row is written.
     require!(args.pool_base_mint_off >= 8, FairError::InvalidParameter);
-    // 所有偏移必填：留 0 就等于「这一项不校验」，那所谓严格验证就退化成管理员的填写习惯。
-    // 阈值、总量、leftover、起始费率、池 config / creator / 两份 reserve 全部非零，才允许落库。
+    // All offsets are mandatory: leaving 0 means this check is skipped, and strict validation would degrade into whatever the admin felt like filling in. Threshold, total supply, leftover, starting fee, pool config, creator and both reserves must all be non-zero before the row is written.
+
     require!(
         args.pool_config_off > 0
             && args.pool_creator_off > 0
@@ -82,8 +82,8 @@ pub fn allow_curve(ctx: Context<AllowCurve>, args: AllowCurveArgs) -> Result<()>
         FairError::CurveOwnerMismatch
     );
 
-    // 费率不自我循环：读目标配置表里的真实起始费率，与合约常量对一遍。
-    // 表里收的不是 1.5%、我们却对外宣传 1.5%，那是骗人；不一致就在落库这一刻拦下来。
+    // The fee does not compare against itself: the real starting fee is read from the target config table and compared with the contract constant. A table charging something other than the advertised 1.5% would be a lie, so a mismatch is rejected at this moment.
+
     let cfg_data = ctx.accounts.dbc_config.try_borrow_data()?;
     let fee_off = args.cfg_fee_off as usize;
     require!(cfg_data.len() >= fee_off + 8, FairError::InvalidParameter);
@@ -112,10 +112,10 @@ pub fn allow_curve(ctx: Context<AllowCurve>, args: AllowCurveArgs) -> Result<()>
     a.cfg_supply_off = args.cfg_supply_off;
     a.cfg_fee_off = args.cfg_fee_off;
 
-    // 经济参数不接受调用方输入，一律写合约常量：这张表就是"我们宣传的那套参数"。
-    // 其中曲线阶段费率在上面已经跟目标配置表的真值对过，写进来的常量不是自说自话。
-    // 曲线/进池/锁仓三个比例**不登记**：DBC 配置账户里没有 `swap_base_amount`，
-    // 链上读不到就不该在链上写一个假的。比例口径见 `create-configs.mjs` 的离线断言。
+    // Economic parameters do not accept caller input and always come from contract constants: this table is the set of parameters we advertise. The curve-phase fee was already compared against the target config's real value above, so the constant written here is not a self-declaration. The curve, pool and lock ratios are not registered: DBC's config account has no swap_base_amount, and a value that cannot be read on-chain should not be written on-chain. The ratio convention lives in the offline assertions of create-configs.mjs.
+
+
+
     a.fee_bps_curve = FEE_BPS_CURVE;
     a.fee_bps_post = FEE_BPS_POST;
 
@@ -144,8 +144,8 @@ pub struct ToggleCurve<'info> {
     pub allowed_curve: Account<'info, AllowedCurve>,
 }
 
-/// 停用/启用一行白名单。换表的可审计路径就是：先 stop 旧行 → 建新行 → 两步都留事件。
-/// 不提供"原地改偏移"的指令，这样任何一次参数域变更在链上都是可追溯的两条记录。
+/// Stop or resume a whitelist row. The auditable way to switch tables is: stop the old row, create the new one, and keep events for both steps. There is no edit-offsets-in-place instruction, so every parameter-domain change leaves two traceable records on-chain.
+
 pub fn set_curve_active(ctx: Context<ToggleCurve>, active: bool) -> Result<()> {
     ctx.accounts.allowed_curve.active = active;
     emit!(CurveToggled {
@@ -158,7 +158,7 @@ pub fn set_curve_active(ctx: Context<ToggleCurve>, active: bool) -> Result<()> {
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
 pub struct AllowDammArgs {
-    /// 池账户偏移（全部强制非零，0 等于「这一项不校验」）
+    /// Pool account offsets, all forced non-zero since 0 means that check is skipped
     pub pool_cliff_fee_off: u16,
     pub pool_token_a_mint_off: u16,
     pub pool_token_b_mint_off: u16,
@@ -166,13 +166,13 @@ pub struct AllowDammArgs {
     pub pool_token_b_vault_off: u16,
     pub pool_collect_fee_mode_off: u16,
     pub pool_creator_off: u16,
-    /// position 账户偏移
+    /// Position account offsets
     pub position_pool_off: u16,
     pub position_locked_liq_off: u16,
-    /// 这一代池子应有的费率分子（1e9 = 100%）与 collect_fee_mode 取值
+    /// Fee numerator this pool generation should carry (1e9 = 100%) together with the collect_fee_mode value
     pub expected_pool_fee: u64,
     pub collect_fee_mode_only_b: u8,
-    /// 四条 CPI 的判别子，全部强制非零
+    /// Discriminators for the four CPIs, all forced non-zero
     pub disc_swap: [u8; 8],
     pub disc_add_liquidity: [u8; 8],
     pub disc_permanent_lock: [u8; 8],
@@ -187,22 +187,22 @@ pub struct AllowDamm<'info> {
     #[account(seeds = [CONFIG_SEED], bump = config.bump, has_one = admin @ FairError::Unauthorized)]
     pub config: Account<'info, Config>,
 
-    /// CHECK: 白名单目标程序，仅校验可执行
+    /// CHECK: whitelisted target program, only checked to be executable
     pub damm_program: UncheckedAccount<'info>,
 
-    /// CHECK: 该 DAMM 程序下的迁移配置（cp-amm 的 pool config），派生迁移目标池用
+    /// CHECK: migration config under that DAMM program (the cp-amm pool config), used to derive the migration target pool
     pub damm_migration_config: UncheckedAccount<'info>,
 
-    /// CHECK: DBC 程序，只用来现场推导 `pool_authority` 与配置里的
-    /// `pool_creator_authority` 比对（证明这张配置只让 DBC 建池）
+    /// CHECK: DBC program, used only to derive pool_authority on the spot and compare it with pool_creator_authority in the config, proving that config only lets DBC create pools
+
     pub dbc_program: UncheckedAccount<'info>,
 
     #[account(
         init,
         payer = admin,
         space = 8 + AllowedDamm::INIT_SPACE,
-        // 一个 program 下可以登记多张迁移配置：seed 里带上 config，
-        // 于是「哪条记录」和「哪张 config」在地址层面就绑死，字段被改也解不出同一个地址。
+        // Several migration configs can be registered under one program: the config is part of the seed, so which record and which config are bound at the address level, and a field change cannot derive the same address.
+
         seeds = [ALLOWED_DAMM_SEED, damm_program.key().as_ref(), damm_migration_config.key().as_ref()],
         bump
     )]
@@ -214,9 +214,9 @@ pub struct AllowDamm<'info> {
 pub fn allow_damm(ctx: Context<AllowDamm>, args: AllowDammArgs) -> Result<()> {
     require!(ctx.accounts.damm_program.executable, FairError::InvalidParameter);
     require!(ctx.accounts.dbc_program.executable, FairError::InvalidParameter);
-    // 迁移配置必须是这个 DAMM 程序下的**真 Config**，且它的 `pool_creator_authority`
-    // 就是这张 `dbc_program` 的 `pool_authority`：登记这一刻就把「只允许 DBC 建池」
-    // 钉进白名单，而不是等到绑池时才发现配错了对象。
+    // The migration config must be a real Config under this DAMM program and its pool_creator_authority must be this dbc_program's pool_authority: the rule that only DBC may create the pool is pinned at registration time instead of surfacing as a mismatch when binding.
+
+
     {
         let cfg_data = ctx.accounts.damm_migration_config.try_borrow_data()?;
         verify_damm_config_guarded(
@@ -228,8 +228,8 @@ pub fn allow_damm(ctx: Context<AllowDamm>, args: AllowDammArgs) -> Result<()> {
             ctx.accounts.dbc_program.key,
         )?;
     }
-    // 偏移必填：留 0 就等于「这一项不校验」。与 `allow_curve` 同一口径 ——
-    // 一旦允许留空，所谓严格验证就退化成管理员的填写习惯。
+    // Offsets are mandatory: leaving 0 means that check is skipped. Same convention as allow_curve, because once blanks are allowed, strict validation degrades into the admin's filling habits.
+
     require!(
         args.pool_cliff_fee_off > 0
             && args.pool_token_a_mint_off > 0
@@ -242,18 +242,18 @@ pub fn allow_damm(ctx: Context<AllowDamm>, args: AllowDammArgs) -> Result<()> {
             && args.position_locked_liq_off > 0,
         FairError::InvalidParameter
     );
-    // 费率与判别子同样不允许「管理员填什么就是什么」：
-    // A2（2026-12-10 红字决定）：迁移后 0.5% 由 `FEE_BPS_POST` 推出来的常量钉死，
-    //   池账户里按 1e9 记 100%，所以这里必须是 5,000,000；collect_fee_mode 只能是 OnlyB。
-    //   白皮书写的「迁移后 0.5% 是编译期常量、没有修改入口」从这一刻起对得上代码。
+    // Fees and discriminators also refuse admin-chooses-anything: decision A2 on 2026-12-10 pins the 0.5% post-migration fee to the constant derived from FEE_BPS_POST, recorded as 1e9 = 100% in the pool account, so this value must be 5,000,000, and collect_fee_mode may only be OnlyB. The whitepaper claim that the post-migration 0.5% is a compile-time constant with no modification entry matches the code from this point on.
+
+
+
     require!(
         args.expected_pool_fee == DAMM_POOL_FEE_NUMERATOR
             && args.collect_fee_mode_only_b == DAMM_COLLECT_FEE_MODE_ONLY_B,
         FairError::InvalidParameter
     );
-    // A3 方案二（红字选定）：四条 CPI 判别子写死，登记时必须逐位等于常量。
-    //   白名单仍按 (program, migration_config) 登记，换 AMM 程序只要新增一条记录、不用升级合约；
-    //   但「调哪条指令」不再由管理员决定，调不到 remove_liquidity 这类能取走永久锁仓流动性的指令。
+    // Decision A3, option two: the four CPI discriminators are hardcoded and registration must match them exactly. Whitelisting still works by (program, migration_config), so switching AMM programs only needs a new record rather than a contract upgrade, but which instruction gets called is no longer up to the admin, so instructions such as remove_liquidity that could take the permanently locked liquidity cannot be reached.
+
+
     require!(
         args.disc_swap == DAMM_DISC_SWAP
             && args.disc_add_liquidity == DAMM_DISC_ADD_LIQUIDITY
@@ -282,8 +282,8 @@ pub fn allow_damm(ctx: Context<AllowDamm>, args: AllowDammArgs) -> Result<()> {
     a.disc_claim_fee = args.disc_claim_fee;
     a.active = true;
     a.bump = ctx.bumps.allowed_damm;
-    // A5：登记与开关是同一层级的管理动作，两边都要留痕；
-    // 之前只有 `set_damm_active` 发事件，新增/覆盖记录在链上完全静默。
+    // Decision A5: registration and switching are the same class of administrative action and both must leave traces; previously only set_damm_active emitted an event and add or overwrite was silent on-chain.
+
     emit!(DammAllowed {
         program: a.program,
         migration_config: a.migration_config,
@@ -342,19 +342,19 @@ pub struct DammAllowed {
 #[event]
 pub struct DammToggled {
     pub program: Pubkey,
-    /// 一个 program 下可以有多条记录，事件里必须带上是哪一张配置，否则链下对不上。
+    /// One program can have several records, so the event must carry which config it refers to, otherwise off-chain bookkeeping cannot match.
     pub migration_config: Pubkey,
     pub active: bool,
 }
 
 // ---------------------------------------------------------------------------
-// External 出口登记（2026-12-13 P0-01）
+// External exit registration (2026-12-13 P0-01)
 // ---------------------------------------------------------------------------
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
 pub struct AllowExitArgs {
-    /// destination 的 owner program。三条出路设计已定：External 出口必须是
-    /// 某个程序持有的 PDA，owner 必须是程序 ID，不能是 System program（普通钱包）。
+    /// Owner program of the destination. The three-exit design is final: an External exit must be a PDA held by some program, its owner must be a program id and cannot be the System program, that is a plain wallet.
+
     pub owner_program: Pubkey,
 }
 
@@ -366,15 +366,15 @@ pub struct AllowExit<'info> {
     #[account(seeds = [CONFIG_SEED], bump = config.bump, has_one = admin @ FairError::Unauthorized)]
     pub config: Account<'info, Config>,
 
-    /// CHECK: 85% 的唯一收款地址。三条出路设计已定：External 必须是程序持有的 PDA。
+    /// CHECK: the single 85% recipient. The three-exit design is final: External must be a program-held PDA.
     pub destination: UncheckedAccount<'info>,
 
     #[account(
         init,
         payer = admin,
         space = 8 + AllowedExit::INIT_SPACE,
-        // 地址由 destination 派生：登记哪一枚账户、就只放行哪一枚，
-        // 不存在「同 owner 的别的账户也能收款」的模糊地带。
+        // The address is derived from the destination: whichever account is registered is the only one allowed, with no grey area where another account with the same owner could also receive.
+
         seeds = [ALLOWED_EXIT_SEED, destination.key().as_ref()],
         bump
     )]
@@ -390,21 +390,21 @@ pub fn allow_exit(ctx: Context<AllowExit>, args: AllowExitArgs) -> Result<()> {
         owner == args.owner_program,
         FairError::InvalidParameter
     );
-    // 出口账户必须是一枚「活账户」：可执行程序账户不行（升级权可直接提走余额），
-    // 本协议自有账户不行（等于把 85% 绕回协议），代币账户不行（authority 可关闭并取走租金），
-    // 升级加载器 / ProgramData 不行。
+    // The exit account must be a live account: an executable program account is out, since the upgrade authority can move the balance away; one of our own accounts is out, since it would route the 85% back into the protocol; a token account is out, since its authority can close it and take the rent; and an upgrade loader or ProgramData account is out.
+
+
     require!(!dest.executable, FairError::InvalidParameter);
     require!(
         !token_like_owner(&owner) && owner != crate::ID && !loader_owned(&owner),
         FairError::InvalidParameter
     );
-    // 三条出路设计已定：External 出口必须是程序持有的 PDA，普通钱包（System-owned）一律不接受。
-    // 由程序持有的账户不能靠「关户」把余额取走（多数程序账户由代码约束），也比单个私钥更难被单点攻破。
+    // The three-exit design is final: an External exit must be a program-held PDA, and plain System-owned wallets are never accepted. A program-held account cannot be closed to withdraw its balance, since most program accounts are constrained by code, and it is harder to compromise than a single private key.
+
     require!(
         owner != anchor_lang::system_program::ID,
         FairError::InvalidParameter
     );
-    // 程序持有的 PDA 必须是租金豁免的活账户，否则随时可能被关掉。
+    // A program-held PDA must be a rent-exempt live account, otherwise it can be closed at any time.
     require!(
         anchor_lang::solana_program::rent::Rent::get()?
             .is_exempt(dest.lamports(), dest.data_len()),

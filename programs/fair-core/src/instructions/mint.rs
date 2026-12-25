@@ -15,14 +15,14 @@ pub struct TokenMeta {
     pub uri: [u8; 200],
 }
 
-/// 出口账户的 owner 若落在代币程序上，就是一枚可以被 authority 关闭并取走租金的
-/// 普通代币账户 —— 对外承诺的 85% 落点随时会消失，一律拒绝。
+/// If an exit account's owner is a token program it is an ordinary token account that its authority can close and take the rent for, so the promised 85% destination can vanish at any time and is always rejected.
+
 pub(crate) fn token_like_owner(owner: &Pubkey) -> bool {
     *owner == anchor_spl::token::ID || *owner == anchor_spl::token_2022::ID
 }
 
-/// 升级加载器（BPFLoaderUpgradeable / BPFLoader2 / BPFLoader）持有的是 ProgramData 一类
-/// 可回收账户：程序升级权可以把余额转走，同样不能作为出口落点。
+/// Upgrade loaders (BPFLoaderUpgradeable, BPFLoader2, BPFLoader) hold reclaimable accounts such as ProgramData, whose balance the upgrade authority can move out, so they cannot serve as an exit destination either.
+
 pub(crate) fn loader_owned(owner: &Pubkey) -> bool {
     use anchor_lang::solana_program::bpf_loader;
     use anchor_lang::solana_program::bpf_loader_deprecated;
@@ -32,12 +32,12 @@ pub(crate) fn loader_owned(owner: &Pubkey) -> bool {
         || *owner == bpf_loader_deprecated::ID
 }
 
-/// 注册一枚「已经存在」的币：mint 由曲线程序在它自己的建池指令里铸造并一次性铸满，
-/// 本程序不建 mint、不铸币、不弃权（那些动作在曲线程序里已经做完），只做三件事：
-///   1. 证明这枚 mint 确实是我们白名单里某一张表下、某个已建好的池子的 base mint；
-///   2. 证明这枚 mint 已经铸满、增发与冻结权限都已弃权；
-///   3. 落 TokenConfig 与发射凭据。
-/// 用哪张表、哪个池，由调用方在账户里指定，合约只按白名单核对——以后换池换表不用改字节码。
+/// Register a token that already exists. The mint is created and fully minted by the curve program inside its own pool-creation instruction, so this program does not create the mint, mint tokens or renounce authorities; the curve program already did all of that. Three things happen here: prove the mint is the base mint of an existing pool under one of our whitelisted tables, prove it is fully minted with mint and freeze authorities renounced, and write TokenConfig plus the launch receipt. Which table and pool to use is specified by the caller in the accounts and checked against the whitelist, so switching pools or tables never needs a bytecode change.
+
+
+
+
+
 fn verify_curve_backed_mint<'info>(
     a: &AllowedCurve,
     dbc_program: &UncheckedAccount<'info>,
@@ -52,7 +52,7 @@ fn verify_curve_backed_mint<'info>(
     require!(dbc_program.executable, FairError::DbcProgramMismatch);
     require!(dbc_pool.owner == &a.dbc_program, FairError::CurveOwnerMismatch);
 
-    // mint 本体：必须已铸满、且增发/冻结权限都不在人手里。
+    // The mint itself must be fully minted, with mint and freeze authorities no longer held by anyone.
     require_eq!(mint.decimals, TOKEN_DECIMALS, FairError::SupplyMismatch);
     require_eq!(mint.supply, TOKEN_TOTAL_SUPPLY, FairError::SupplyMismatch);
     require!(mint.mint_authority.is_none(), FairError::MintNotImmutable);
@@ -83,7 +83,7 @@ fn verify_curve_backed_mint<'info>(
     Ok((quote_reserve, creator))
 }
 
-// ---------------------------------------------------------------- 母币
+// ---------------------------------------------------------------- mother token
 
 #[derive(Accounts)]
 pub struct CreateMotherMint<'info> {
@@ -98,7 +98,7 @@ pub struct CreateMotherMint<'info> {
     )]
     pub config: Account<'info, Config>,
 
-    /// 曲线程序已经建好池、铸满全量的母币 mint。这里只认，不建、不铸。
+    /// The mother mint whose pool the curve program already built and fully minted. Recognized here only; nothing is created or minted.
     #[account(mint::token_program = token_program)]
     pub mother_mint: InterfaceAccount<'info, Mint>,
 
@@ -108,24 +108,24 @@ pub struct CreateMotherMint<'info> {
     )]
     pub allowed_curve: Account<'info, AllowedCurve>,
 
-    /// CHECK: 曲线程序，仅比对白名单
+    /// CHECK: curve program, compared against the whitelist only
     pub dbc_program: UncheckedAccount<'info>,
 
-    /// CHECK: 曲线配置表，仅比对白名单与读取
+    /// CHECK: curve config table, compared against the whitelist and read only
     pub dbc_config: UncheckedAccount<'info>,
 
-    /// CHECK: 本次建好的曲线池
+    /// CHECK: the curve pool built in this launch
     pub dbc_pool: UncheckedAccount<'info>,
 
-    /// CHECK: 5% 的落点，PDA 派生；曲线程序把 leftover 提到它的 ATA
+    /// CHECK: destination of the 5%, a derived PDA whose ATA receives the leftover from the curve program
     #[account(seeds = [DEV_VAULT_SEED], bump)]
     pub dev_vault: UncheckedAccount<'info>,
 
-    /// 5000 万实际落脚的地方：dev_vault 名下的 ATA，本指令顺手建好。
+    /// Where the 50,000,000 actually land: the ATA owned by dev_vault, created here in passing.
     ///
-    /// 必须是 init_if_needed：ATA 地址由 (mint, dev_vault) 公开推导，任何人花一次租金
-    /// 就能提前把它建出来，若用非幂等 `init`，母币将永远发不出来（永久 DoS）。
-    /// 幂等重建时仍由 associated_token 约束强校验 mint / authority / token_program 三者。
+    /// This must be init_if_needed: the ATA address is publicly derivable from (mint, dev_vault), so anyone can pay one rent and create it in advance, and a non-idempotent init would then make the mother token impossible to launch, a permanent DoS. Idempotent re-creation still enforces mint, authority and token_program through the associated_token constraint.
+
+
     #[account(
         init_if_needed,
         payer = admin,
@@ -179,8 +179,8 @@ pub fn create_mother_mint(ctx: Context<CreateMotherMint>, meta: TokenMeta) -> Re
         true,
     )?;
 
-    // 池的 creator 必须是本程序的 config PDA：曲线程序那 80% 只认 creator 签名，
-    // 建池的人（keeper）若把 creator 留给自己，钱就永远收不进协议。这里失败即拒绝注册。
+    // The pool creator must be this program's config PDA: the curve program's 80% only accepts the creator's signature, so a keeper that left the creator as itself would make the money unreachable for the protocol forever. Failing here rejects the registration.
+
     require!(
         ctx.accounts.allowed_curve.pool_creator_off >= 8,
         FairError::InvalidParameter
@@ -191,8 +191,8 @@ pub fn create_mother_mint(ctx: Context<CreateMotherMint>, meta: TokenMeta) -> Re
         FairError::CurveShapeMismatch
     );
 
-    // 白名单若登记了 leftover 偏移，就当场核对：5% 只能落进我们的 dev_vault，
-    // 落进任何别人的地址都直接失败——这条错在发射前发现，而不是等 400 SOL 跑完才发现。
+    // If the whitelist registered a leftover offset, check it on the spot: the 5% may only land in our dev_vault, and any other address fails immediately, so the error appears before launch instead of after 400 SOL of trading.
+
     if ctx.accounts.allowed_curve.cfg_leftover_off > 0 {
         let cfg_data = ctx.accounts.dbc_config.try_borrow_data()?;
         let leftover = pubkey_at(
@@ -232,8 +232,8 @@ pub fn create_mother_mint(ctx: Context<CreateMotherMint>, meta: TokenMeta) -> Re
     receipt.mint = mint_key;
     receipt.mother_mint = mint_key;
     receipt.pool = ctx.accounts.dbc_pool.key();
-    // 链上 creator 以池子里记的为准；表里没登记该偏移时退回签名人。
-    // 凭据记的是「人」：池的 creator 已经固定成本程序 PDA，不再有溯源价值。
+    // The on-chain creator follows what the pool records, falling back to the signer when the table has no such offset. The receipt records a person: the pool creator is already pinned to this program's PDA and no longer useful for attribution.
+
     receipt.creator = ctx.accounts.admin.key();
     receipt.is_mother = true;
     receipt.raised_lamports = quote_reserve;
@@ -244,7 +244,7 @@ pub fn create_mother_mint(ctx: Context<CreateMotherMint>, meta: TokenMeta) -> Re
     let config = &mut ctx.accounts.config;
     config.mother_mint = mint_key;
     config.token_count = config.token_count.saturating_add(1);
-    // 释放计时不在这里起跑：要等迁移完成、leftover 真的提进 dev_vault 之后（bind_pool）。
+    // The vesting clock does not start here; it waits until migration completes and the leftover is actually withdrawn into dev_vault (bind_pool).
 
     emit!(LaunchRecorded {
         mint: mint_key,
@@ -255,7 +255,7 @@ pub fn create_mother_mint(ctx: Context<CreateMotherMint>, meta: TokenMeta) -> Re
     Ok(())
 }
 
-// ---------------------------------------------------------------- 子币
+// ---------------------------------------------------------------- child token
 
 #[derive(Accounts)]
 pub struct CreateChildToken<'info> {
@@ -265,8 +265,8 @@ pub struct CreateChildToken<'info> {
     #[account(mut, seeds = [CONFIG_SEED], bump = config.bump)]
     pub config: Account<'info, Config>,
 
-    /// 曲线程序已经建好池、铸满全量的子币 mint。这里只认，不建、不铸。
-    /// `signer` 是抢注护栏：注册人必须持有这枚 mint 的密钥，见 handler 里的说明。
+    /// The child mint whose pool the curve program already built and fully minted. Recognized here only. The signer is the anti-front-running guard: the registrant must hold this mint's key, see the note in the handler.
+
     #[account(signer, mint::token_program = token_program)]
     pub child_mint: InterfaceAccount<'info, Mint>,
 
@@ -276,13 +276,13 @@ pub struct CreateChildToken<'info> {
     )]
     pub allowed_curve: Account<'info, AllowedCurve>,
 
-    /// CHECK: 曲线程序，仅比对白名单
+    /// CHECK: curve program, compared against the whitelist only
     pub dbc_program: UncheckedAccount<'info>,
 
-    /// CHECK: 曲线配置表，仅比对白名单与读取
+    /// CHECK: curve config table, compared against the whitelist and read only
     pub dbc_config: UncheckedAccount<'info>,
 
-    /// CHECK: 本次建好的曲线池
+    /// CHECK: the curve pool built in this launch
     pub dbc_pool: UncheckedAccount<'info>,
 
     #[account(
@@ -303,7 +303,7 @@ pub struct CreateChildToken<'info> {
     )]
     pub launch_receipt: Account<'info, LaunchReceipt>,
 
-    /// CHECK: 运营金库（发币手续费 0.01 SOL 的落点），地址由 config 定死
+    /// CHECK: operations vault, destination of the 0.01 SOL launch fee, with the address fixed by config
     #[account(mut, address = config.ops_vault @ FairError::VaultMismatch)]
     pub ops_vault: UncheckedAccount<'info>,
 
@@ -319,39 +319,39 @@ pub fn create_child_token(
     exit_data_hash: [u8; 32],
 ) -> Result<()> {
     require!(!ctx.accounts.config.paused, FairError::Paused);
-    // 抢注护栏：注册签名者必须就是建池人。
-    // 池子建好后 creator 已经转给 token_config PDA，而那个 PDA 地址对所有人都是公开可算的：
-    // 只比 `pool_creator == PDA` 的话，任何人看到池子建好都能抢先调这条指令、把自己写进
-    // `tc.creator`，之后分账时领走这枚币 85%。mint 密钥只有建池人手里有（建池前本地生成、
-    // 建池那一刻才公开地址），所以要求 `child_mint` 本人签名——没私钥就写不进 creator。
-    // 账户表上已有 `signer` 约束，这里再断言一次，防止日后被人把那条约束删掉。
+    // Anti-front-running guard: the registering signer must be the pool creator. After the pool is built the creator has been transferred to the token_config PDA, whose address is publicly derivable, so comparing pool_creator against that PDA alone would let anyone who sees the pool call this instruction first, write themselves into tc.creator, and later collect this token's 85%. Only the creator holds the mint key, generated locally before pool creation and revealed at creation, so child_mint itself must sign; without the private key nobody can write the creator. The signer constraint is already in the account struct and is asserted again here in case it is removed later.
+
+
+
+
+
     require!(
         ctx.accounts.child_mint.to_account_info().is_signer,
         FairError::NotPoolCreator
     );
-    // 子币只要求母币已铸出，不等母币曲线迁移完成：母币池还没起来时也能发子币，
-    // 否则母币一旦卡在曲线上（比如募不满），整个平台连一枚子币都发不出去。
+    // Children only require the mother to be minted, not its curve to have finished migrating: children can launch before the mother's pool is up, otherwise a mother stuck on the curve would block every child launch on the platform.
+
     require!(
         ctx.accounts.config.mother_mint != Pubkey::default(),
         FairError::MotherMintMissing
     );
 
-    // 三个出口都开放（Creator 0 / MotherLiquidity 1 / External 2）。
-    // External 的 85% 直接付给 creator 在 AllowedExit 里预登记的唯一地址（由 admin 治理登记），
-    // 合约只做转账、不 CPI 调外部程序 —— 没有跨程序调用，就没有外部程序返错把分账整笔回滚的风险。
-    // 2026-12-13 复核补正（第二版）：三条出路设计已定，External 出口必须是程序持有的 PDA。
-    // 普通钱包（System-owned）不再允许：登记时即拒，避免 85% 落到单个私钥上。
-    // 反对“任意同 owner 账户”放行。
-    // 注意 set_exit_active(false) 只影响以后新建的币，不会停止已发行的 External 币继续向原地址分账。
+    // All three exits are enabled (Creator 0, MotherLiquidity 1, External 2). In External mode the 85% is paid directly to the single address pre-registered in AllowedExit by the admin, and the contract only transfers without calling the external program, so no cross-program call can fail and roll back the whole split. 2026-12-13 review correction, second version: the three-exit design is final and an External exit must be a program-held PDA. Plain System-owned wallets are no longer accepted and are rejected at registration, so the 85% never lands on a single private key. Allowing any account with the same owner is explicitly rejected. Note that set_exit_active(false) only affects tokens created afterwards and does not stop an already launched External token from paying its original address.
+
+
+
+
+
+
     match exit_mode {
         ExitMode::External => {
             require!(exit_program != Pubkey::default(), FairError::InvalidExitMode);
-            // 2026-12-13 复核 P0-01：此前 remaining_accounts[0] 同时被要求
-            // `== exit_program` 和 `!= exit_program`，两条互斥，任何 External 创建都必失败。
-            // 现在账户面固定为两枚：
-            //   [0] AllowedExit PDA（由 destination 派生，admin 预登记）
-            //   [1] destination 本身（85% 的唯一收款地址，写进 TokenConfig.exit_program）
-            // 没有任何「同 owner 的任意账户」可以替代，登记哪一枚就只能付给哪一枚。
+            // 2026-12-13 review P0-01: previously remaining_accounts[0] was required both to equal and to differ from exit_program, two mutually exclusive rules that made every External creation fail. The account surface is now fixed at two accounts: [0] the AllowedExit PDA derived from destination and pre-registered by admin, and [1] the destination itself, the single 85% recipient written into TokenConfig.exit_program. No other account with the same owner can substitute, so whichever account was registered is the only one that can be paid.
+
+
+
+
+
             let allowed_ai = ctx
                 .remaining_accounts
                 .first()
@@ -386,11 +386,11 @@ pub fn create_child_token(
                 FairError::InvalidParameter
             );
 
-            // destination 本体的结构约束（与登记时同口径，防止登记后被改属性）：
-            // 不能是可执行程序账户、本协议自有账户、代币账户、升级加载器账户。
-            // 2026-12-13 第二批复核：三条出路设计已定，External 出口必须是程序持有的 PDA。
-            // 这里再拒一次 System-owned —— 即使链上遗留着旧版（允许普通钱包）登记的 AllowedExit，
-            // 升级后也不能拿它建币；不能只靠登记端拦截。
+            // Structural constraints on the destination, the same convention as at registration so attributes cannot change afterwards: it may not be an executable program account, one of our own accounts, a token account or an upgrade-loader account. Second review pass on 2026-12-13: the three-exit design is final and an External exit must be a program-held PDA. A System-owned account is rejected again here, because an AllowedExit registered by an older version that allowed plain wallets must not be usable after the upgrade; the registration side alone is not enough.
+
+
+
+
             require!(
                 *dest_ai.owner != anchor_lang::system_program::ID,
                 FairError::InvalidParameter
@@ -402,7 +402,7 @@ pub fn create_child_token(
                     && !loader_owned(dest_ai.owner),
                 FairError::InvalidParameter
             );
-            // 按该账户实际 data 长度判断租金豁免（旧写法 minimum_balance(0) 会低估有数据的 PDA）。
+            // Rent exemption is judged from the account's actual data length; the old minimum_balance(0) underestimated PDAs that hold data.
             require!(
                 anchor_lang::solana_program::rent::Rent::get()?
                     .is_exempt(dest_ai.lamports(), dest_ai.data_len()),
@@ -426,8 +426,8 @@ pub fn create_child_token(
         false,
     )?;
 
-    // 子币池的 creator 必须转给这枚币自己的 token_config PDA：曲线费只认 creator 签名，
-    // 留在 keeper 或任何人手里，这笔钱就永远收不进协议。
+    // The child pool creator must be transferred to this token's own token_config PDA: curve fees only accept the creator's signature, and if it stays with the keeper or anyone else the money never reaches the protocol.
+
     require!(
         ctx.accounts.allowed_curve.pool_creator_off >= 8,
         FairError::InvalidParameter
@@ -443,7 +443,7 @@ pub fn create_child_token(
 
     let tc = &mut ctx.accounts.token_config;
     tc.mint = mint_key;
-    // 85% 的去处认签名人：池子的 creator 是 token_config PDA（收手续费用），不当收款人。
+    // The 85% destination is attributed to the signer: the pool creator is the token_config PDA, which collects fees and is not the recipient.
     tc.creator = ctx.accounts.creator.key();
     tc.is_mother = false;
     tc.name = meta.name;
@@ -452,8 +452,8 @@ pub fn create_child_token(
     tc.exit_mode = exit_mode;
     tc.exit_program = exit_program;
     tc.exit_data_hash = exit_data_hash;
-    // 出口在这一刻定死：三种出口都没有 setter，发币后任何一方都改不了这 85% 的落点。
-    // 这是对外承诺，也是白皮书「选定后不可变」的链上依据。`exit_mode` 本身就是全部答案。
+    // The exit is fixed at this moment: none of the three exits has a setter, so no party can change where the 85% goes after launch. This is the public commitment and the on-chain basis for the whitepaper claim that the choice is immutable; exit_mode is the whole answer.
+
     tc.curve_pool = ctx.accounts.dbc_pool.key();
     tc.curve_config = ctx.accounts.dbc_config.key();
     tc.pool = Pubkey::default();
@@ -467,7 +467,7 @@ pub fn create_child_token(
     receipt.mint = mint_key;
     receipt.mother_mint = ctx.accounts.config.mother_mint;
     receipt.pool = ctx.accounts.dbc_pool.key();
-    // 凭据记的是「人」：池的 creator 已经固定成 token_config PDA，不再有溯源价值。
+    // The receipt records a person: the pool creator is already pinned to the token_config PDA and no longer useful for attribution.
     receipt.creator = ctx.accounts.creator.key();
     receipt.is_mother = false;
     receipt.raised_lamports = quote_reserve;
@@ -478,15 +478,15 @@ pub fn create_child_token(
     let config = &mut ctx.accounts.config;
     config.token_count = config.token_count.saturating_add(1);
 
-    // 发币固定手续费：0.01 SOL，payer → 运营金库。放在最后一步：
-    // 前面任何一条断言打回，整笔交易原子回滚，不会出现「收了钱没发成币」。
-    // 金额是常量、没有 setter；只有走本程序登记的发币才收得到（绕过平台直接建池的人
-    // 本来就拿不到曲线费分成与迁移绑定）。
+    // Fixed launch fee of 0.01 SOL from the payer to the operations vault, placed last: if any earlier assertion rejects, the whole transaction rolls back atomically, so money can never be charged without a token being launched. The amount is a constant with no setter, and only launches registered through this program pay it, since anyone building a pool directly bypasses both the curve-fee share and the migration binding.
+
+
+
     //
-    // 必须走 System 程序的 CPI，不能直接改 lamports：payer 是 System-owned 账户，
-    // 本程序没有它的所有权，直改余额会被运行时判成
-    // 「instruction spent from the balance of an account it does not own」
-    // （2026-12-09 本地回归第一次就是这么失败的）。
+    // This must be a System program CPI and cannot edit lamports directly: the payer is a System-owned account, this program does not own it, and editing the balance directly is rejected as instruction spent from the balance of an account it does not own (the first local regression on 2026-12-09 failed exactly this way).
+
+
+
     anchor_lang::system_program::transfer(
         CpiContext::new(
             ctx.accounts.system_program.to_account_info(),
